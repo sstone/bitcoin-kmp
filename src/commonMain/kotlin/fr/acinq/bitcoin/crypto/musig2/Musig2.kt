@@ -71,7 +71,7 @@ public data class Session(private val data: ByteVector, private val keyAggCache:
      * @return a musig2 partial signature.
      */
     public fun sign(secretNonce: SecretNonce, privateKey: PrivateKey): ByteVector32 {
-        return Secp256k1.musigPartialSign(secretNonce.data.toByteArray(), privateKey.value.toByteArray(), keyAggCache.toByteArray(), this.toByteArray()).byteVector32()
+        return secretNonce.consume { Secp256k1.musigPartialSign(it, privateKey.value.toByteArray(), keyAggCache.toByteArray(), this.toByteArray()).byteVector32() }
     }
 
     /**
@@ -119,15 +119,26 @@ public data class Session(private val data: ByteVector, private val keyAggCache:
  * Musig2 secret nonce, that should be treated as a private opaque blob.
  * This nonce must never be persisted or reused across signing sessions.
  */
-public data class SecretNonce(internal val data: ByteVector) {
-    public constructor(bin: ByteArray) : this(bin.byteVector())
+public class SecretNonce(private val data: ByteArray) {
     public constructor(hex: String) : this(Hex.decode(hex))
 
+    private var used = false
+
     init {
-        require(data.size() == Secp256k1.MUSIG2_SECRET_NONCE_SIZE) { "musig2 secret nonce must be ${Secp256k1.MUSIG2_SECRET_NONCE_SIZE} bytes" }
+        require(data.size == Secp256k1.MUSIG2_SECRET_NONCE_SIZE) { "musig2 secret nonce must be ${Secp256k1.MUSIG2_SECRET_NONCE_SIZE} bytes" }
+    }
+
+    public fun <T> consume(block: (ByteArray) -> T): T {
+        check(!used) { "secret nonce has already been used" }
+        used = true
+        return block(data)
     }
 
     override fun toString(): String = "<secret_nonce>"
+
+    override fun equals(other: Any?): Boolean = other is SecretNonce && data.contentEquals(other.data)
+
+    override fun hashCode(): Int = data.contentHashCode()
 
     public companion object {
         /**
