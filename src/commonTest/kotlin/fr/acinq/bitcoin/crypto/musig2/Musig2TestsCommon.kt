@@ -54,7 +54,7 @@ class Musig2TestsCommon {
         val publicKeyX = uncompressedPublicKey.drop(1).take(32).reversed().toByteArray()
         val publicKeyY = uncompressedPublicKey.takeLast(32).reversed().toByteArray()
         val magic = Hex.decode("220EDCF1")
-        return SecretNonce(magic + serialized.take(64) + publicKeyX + publicKeyY)
+        return SecretNonce.fromBytesForTestingOnly(magic + serialized.take(64) + publicKeyX + publicKeyY)
     }
 
     @Test
@@ -129,12 +129,12 @@ class Musig2TestsCommon {
         val tests = TestHelpers.readResourceAsJson("musig2/sign_verify_vectors.json")
         val sk = PrivateKey.fromHex(tests.jsonObject["sk"]!!.jsonPrimitive.content)
         val pubkeys = tests.jsonObject["pubkeys"]!!.jsonArray.map { PublicKey(ByteVector(it.jsonPrimitive.content)) }
-        val secnonces = tests.jsonObject["secnonces"]!!.jsonArray.map { deserializeSecretNonce(it.jsonPrimitive.content) }
         val pnonces = tests.jsonObject["pnonces"]!!.jsonArray.map { IndividualNonce(it.jsonPrimitive.content) }
         val aggnonces = tests.jsonObject["aggnonces"]!!.jsonArray.map { AggregatedNonce(it.jsonPrimitive.content) }
         val msgs = tests.jsonObject["msgs"]!!.jsonArray.map { ByteVector(it.jsonPrimitive.content) }
 
         tests.jsonObject["valid_test_cases"]!!.jsonArray.forEach {
+            val secnonces = tests.jsonObject["secnonces"]!!.jsonArray.map { deserializeSecretNonce(it.jsonPrimitive.content) }
             val keyIndices = it.jsonObject["key_indices"]!!.jsonArray.map { it.jsonPrimitive.int }
             val nonceIndices = it.jsonObject["nonce_indices"]!!.jsonArray.map { it.jsonPrimitive.int }
             val expected = ByteVector32.fromValidHex(it.jsonObject["expected"]!!.jsonPrimitive.content)
@@ -148,7 +148,7 @@ class Musig2TestsCommon {
             if (msgs[messageIndex].bytes.size == 32) {
                 val session = Session.create(aggnonce, ByteVector32(msgs[messageIndex]), keyagg)
                 assertNotNull(session)
-                val psig = session.sign(secnonces[keyIndices[signerIndex]], sk)
+                val psig = session.sign(secnonces[keyIndices[signerIndex]], sk).right!!
                 assertEquals(expected, psig)
                 assertTrue(session.verify(psig, pnonces[nonceIndices[signerIndex]], pubkeys[keyIndices[signerIndex]]))
             }
@@ -224,7 +224,6 @@ class Musig2TestsCommon {
         val tweaks = tests.jsonObject["tweaks"]!!.jsonArray.map { ByteVector32.fromValidHex(it.jsonPrimitive.content) }
         val msg = ByteVector32.fromValidHex(tests.jsonObject["msg"]!!.jsonPrimitive.content)
 
-        val secnonce = deserializeSecretNonce(tests.jsonObject["secnonce"]!!.jsonPrimitive.content)
         val aggnonce = AggregatedNonce(tests.jsonObject["aggnonce"]!!.jsonPrimitive.content)
 
         assertEquals(pubkeys[0], sk.publicKey())
@@ -241,7 +240,8 @@ class Musig2TestsCommon {
             val keyagg = tweakIndices.fold(KeyAggCache.create(keyIndices.map { pubkeys[it] }).second) { keyAgg, tweakIdx -> keyAgg.tweak(tweaks[tweakIdx], isXonly[tweakIdx]).right!!.first }
             val session = Session.create(aggnonce, msg, keyagg)
             assertNotNull(session)
-            val psig = session.sign(secnonce, sk)
+            val secnonce = deserializeSecretNonce(tests.jsonObject["secnonce"]!!.jsonPrimitive.content)
+            val psig = session.sign(secnonce, sk).right!!
             assertEquals(expected, psig)
             assertTrue(session.verify(psig, pnonces[nonceIndices[signerIndex]], pubkeys[keyIndices[signerIndex]]))
         }
@@ -289,7 +289,7 @@ class Musig2TestsCommon {
 
         // Create partial signatures from each participant.
         val session = Session.create(aggnonce, msg, keyAggCache)
-        val psigs = privkeys.indices.map { session.sign(secnonces[it], privkeys[it]) }
+        val psigs = privkeys.indices.map { session.sign(secnonces[it], privkeys[it]).right!! }
         // Verify individual partial signatures.
         pubkeys.indices.forEach { assertTrue(session.verify(psigs[it], pubnonces[it], pubkeys[it])) }
         // Aggregate partial signatures into a single signature.
