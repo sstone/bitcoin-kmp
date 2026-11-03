@@ -20,6 +20,7 @@ import fr.acinq.bitcoin.BtcSerializer.Companion.writeScript
 import fr.acinq.bitcoin.BtcSerializer.Companion.writeUInt32
 import fr.acinq.bitcoin.BtcSerializer.Companion.writeUInt64
 import fr.acinq.bitcoin.Protocol.PROTOCOL_VERSION
+import fr.acinq.bitcoin.Satoshi.Companion.sumInRange
 import fr.acinq.bitcoin.crypto.Digest
 import fr.acinq.bitcoin.io.ByteArrayOutput
 import fr.acinq.bitcoin.io.Input
@@ -377,6 +378,20 @@ public data class Transaction(
 
     public val txid: TxId by lazy { TxId(hash) }
 
+    public fun validate() {
+        require(txIn.isNotEmpty()) { "input list cannot be empty" }
+        require(txOut.isNotEmpty()) { "output list cannot be empty" }
+        txOut.forEach { TxOut.validate(it) }
+        requireNotNull(txOut.map { it.amount }.sumInRange()) { "sum of output amounts if invalid" }
+        val outPoints = txIn.map { it.outPoint }
+        require(outPoints.count() == outPoints.toSet().size) { "duplicate inputs" }
+        if (isCoinbase()) {
+            require(txIn.first().signatureScript.size() >= 2) { "coinbase script size" }
+            require(txIn.first().signatureScript.size() <= 100) { "coinbase script size" }
+        } else {
+            require(txIn.all { !OutPoint.isCoinbase(it.outPoint) }) { "prevout is null" }
+        }
+    }
     /**
      * @param i         index of the tx input to update
      * @param sigScript new signature script
@@ -927,7 +942,10 @@ public data class Transaction(
     public fun correctlySpends(previousOutputs: Map<OutPoint, TxOut>, scriptFlags: Int) {
         val prevouts = SpentOutputs(txIn.map { previousOutputs[it.outPoint]!! })
         for (i in 0 until txIn.count()) {
-            if (OutPoint.isCoinbase(txIn.elementAt(i).outPoint)) continue
+            if (OutPoint.isCoinbase(txIn.elementAt(i).outPoint)) {
+                require(this.isCoinbase())
+                continue
+            }
             val prevOutput = previousOutputs.getValue(txIn[i].outPoint)
             val prevOutputScript = prevOutput.publicKeyScript
             val amount = prevOutput.amount

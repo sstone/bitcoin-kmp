@@ -41,6 +41,8 @@ public data class Satoshi(val sat: Long) : Comparable<Satoshi> {
     public companion object {
         public const val COIN: Long = 100_000_000L
         public val MAX_MONEY: Satoshi = Satoshi(21_000_000L * COIN)
+
+        internal fun List<Satoshi>.sumInRange(): Satoshi? = fold(Satoshi(0)) { acc, a -> (acc + a).takeIf { it <= MAX_MONEY } ?: return null }
     }
 }
 

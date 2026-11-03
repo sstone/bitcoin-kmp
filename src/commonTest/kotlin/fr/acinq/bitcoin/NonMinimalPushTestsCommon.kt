@@ -18,6 +18,7 @@ package fr.acinq.bitcoin
 
 import fr.acinq.bitcoin.psbt.Psbt
 import fr.acinq.bitcoin.utils.Either
+import fr.acinq.bitcoin.utils.flatMap
 import fr.acinq.secp256k1.Hex
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -152,8 +153,8 @@ class NonMinimalPushTestsCommon {
         (nonMinimalP2wpkh + nonMinimalP2tr).forEach { script ->
             val prevTx = Transaction(2, listOf(TxIn(OutPoint(TxId(ByteVector32.One), 0), ByteVector.empty, 0)), listOf(TxOut(100_000.sat(), script.byteVector())), 0)
             val tx = Transaction(2, listOf(TxIn(OutPoint(prevTx, 0), ByteVector.empty, 0)), listOf(TxOut(90_000.sat(), p2wpkh.byteVector())), 0)
-            val psbt = Psbt(tx).updateWitnessInputTx(prevTx, 0, taprootInternalKey = pub.xOnly()).right!!
-            assertTrue(psbt.sign(priv, 0).isLeft, Hex.encode(script))
+            val psbt = Psbt.build(tx).flatMap { it.updateInput(OutPoint(prevTx, 0), taprootInternalKey = pub.xOnly()) }.right!!
+            assertTrue(psbt.sign(0, priv).isLeft, Hex.encode(script))
         }
     }
 }

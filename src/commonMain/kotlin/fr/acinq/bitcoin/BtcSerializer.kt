@@ -146,6 +146,7 @@ public abstract class BtcSerializer<T> {
         @JvmOverloads
         public fun varint(input: Input, rangeCheck: Boolean = true): ULong {
             val first = input.read()
+            require(first != -1) { "end of input" }
             val value = when {
                 first < 253 -> first.toULong()
                 first == 253 -> uint16(input).toULong().also { require(it >= 253u) { "non-canonical varint ($it encoded on 3 bytes)" } }

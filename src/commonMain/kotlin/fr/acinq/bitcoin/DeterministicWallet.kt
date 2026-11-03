@@ -132,7 +132,8 @@ public object DeterministicWallet {
                 require(bis.read() == 0)
                 val secretKeyBytes = ByteArray(32)
                 bis.read(secretKeyBytes, 0)
-                return Pair(prefix, ExtendedPrivateKey(secretKeyBytes.byteVector32(), chaincode.byteVector32(), depth, parentPath.derive(childNumber), parent))
+                if (depth == 0) require(childNumber == 0L) { "zero depth with non-zero child number" }
+                return Pair(prefix, ExtendedPrivateKey(secretKeyBytes.byteVector32(), chaincode.byteVector32(), depth, if (depth == 0) KeyPath.empty else parentPath.derive(childNumber), parent))
             }
         }
     }
@@ -209,9 +210,13 @@ public object DeterministicWallet {
             public fun decode(input: String, parentPath: KeyPath = KeyPath.empty): Pair<Int, ExtendedPublicKey> {
                 val (prefix, bin) = Base58Check.decodeWithIntPrefix(input)
                 require(prefix == xpub || prefix == ypub || prefix == zpub || prefix == tpub || prefix == upub || prefix == vpub) { "invalid prefix" }
-                // Serialized extended keys are 78 bytes long, including the 4 bytes prefix.
-                require(bin.size == 74) { "invalid extended key length" }
-                val bis = ByteArrayInput(bin)
+                val xpub = decode(bin, parentPath)
+                return Pair(prefix, xpub)
+            }
+
+            public fun decode(input: ByteArray, parentPath: KeyPath = KeyPath.empty): ExtendedPublicKey {
+                require(input.size == 74) { "invalid extended key length" }
+                val bis = ByteArrayInput(input)
                 val depth = bis.read()
                 val parent = Pack.int32BE(bis).toLong() and 0xffffffff
                 val childNumber = Pack.int32BE(bis).toLong() and 0xffffffff
@@ -219,8 +224,10 @@ public object DeterministicWallet {
                 bis.read(chaincode, 0)
                 val publicKeyBytes = ByteArray(33)
                 bis.read(publicKeyBytes, 0)
-                return Pair(prefix, ExtendedPublicKey(publicKeyBytes.byteVector(), chaincode.byteVector32(), depth, parentPath.derive(childNumber), parent))
+                if (depth == 0) require(childNumber == 0L) { "zero depth with non-zero child number" }
+                return ExtendedPublicKey(publicKeyBytes.byteVector(), chaincode.byteVector32(), depth, if (depth == 0) KeyPath.empty else parentPath.derive(childNumber), parent)
             }
+
         }
     }
 
@@ -270,6 +277,8 @@ public object DeterministicWallet {
 
 public data class KeyPath(@JvmField val path: List<Long>) {
     public constructor(path: String) : this(computePath(path))
+
+    public fun length(): Int = path.size
 
     init {
         require(path.all { DeterministicWallet.isValidChildNumber(it) }) { "child numbers must be between 0 and 2^32 - 1" }

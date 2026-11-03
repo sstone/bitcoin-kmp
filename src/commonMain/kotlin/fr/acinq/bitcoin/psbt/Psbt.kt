@@ -1,5 +1,5 @@
 /*
- * Copyright 2021 ACINQ SAS
+ * Copyright 2026 ACINQ SAS
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -13,1195 +13,764 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 package fr.acinq.bitcoin.psbt
 
 import fr.acinq.bitcoin.*
+import fr.acinq.bitcoin.BtcSerializer.Companion.uint64
+import fr.acinq.bitcoin.Crypto.isPubKeyValid
+import fr.acinq.bitcoin.LexicographicalOrdering.isLessThan
+import fr.acinq.bitcoin.Satoshi.Companion.sumInRange
+import fr.acinq.bitcoin.SigHash.SIGHASH_ALL
+import fr.acinq.bitcoin.SigHash.SIGHASH_DEFAULT
 import fr.acinq.bitcoin.crypto.Pack
 import fr.acinq.bitcoin.io.ByteArrayInput
 import fr.acinq.bitcoin.io.ByteArrayOutput
 import fr.acinq.bitcoin.io.readNBytes
+import fr.acinq.bitcoin.psbt.Psbt
 import fr.acinq.bitcoin.utils.Either
+import fr.acinq.bitcoin.utils.flatMap
 import fr.acinq.bitcoin.utils.getOrElse
-import kotlin.jvm.JvmField
+import kotlin.Int
+import kotlin.collections.plus
+import kotlin.experimental.and
+import kotlin.experimental.or
 import kotlin.jvm.JvmStatic
+import fr.acinq.bitcoin.io.Input as IoInput
+import fr.acinq.bitcoin.io.Output as IoOutput
 
 /**
- * A partially signed bitcoin transaction: see https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki.
- *
- * @param global global psbt data containing the transaction to be signed.
- * @param inputs signing data for each input of the transaction to be signed (order matches the unsigned tx).
- * @param outputs signing data for each output of the transaction to be signed (order matches the unsigned tx).
+ * Partially Signed Bitcoin Transaction, with support for PSBT v2
  */
-public data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<Input>, @JvmField val outputs: List<Output>) {
+@ConsistentCopyVisibility
+public data class Psbt internal constructor(
+    val xpub: Map<ExtendedPublicKeyWithMaster, PublicKeyOrigin> = mapOf(),
+    val txVersion: Long? = null,
+    val fallbackLockTime: Long? = null,
+    val txModifiable: Byte? = null,
+    val version: Int? = null,
+    val proprietary: Set<Generic> = setOf(),
+    val unknown: Set<Generic> = setOf(),
+    val inputs: List<Input> = listOf(),
+    val outputs: List<Output> = listOf()
+) {
 
     init {
-        require(global.tx.txIn.size == inputs.size) { "there must be one partially signed input per input of the unsigned tx" }
-        require(global.tx.txOut.size == outputs.size) { "there must be one partially signed output per output of the unsigned tx" }
+        ensure(inputs.map { it.outPoint }.toSet().size == inputs.size) { PsbtError.ParseError("duplicate inputs") }
+    }
+
+    public fun getVersion(): Int = version ?: 0
+
+    /**
+     * @return the time lock for this PSBT's transaction, or null if inputs have conflicting time locks and a global time lock cannot be computed
+     */
+    public fun computeTimeLock(): Long? {
+        if (getVersion() >= 2) {
+            var timeLock: Long? = 0
+            var heightLock: Long? = 0
+            inputs.forEach {
+                if (it.timeLocktime != null && it.heightLockTime == null) {
+                    heightLock = null // Transaction can no longer have a height locktime
+                    if (timeLock == null) return null
+                } else if (it.timeLocktime == null && it.heightLockTime != null) {
+                    timeLock = null // Transaction can no longer have a time locktime
+                    if (heightLock == null) return null
+                }
+                if (it.timeLocktime != null && timeLock != null) {
+                    timeLock = maxOf(timeLock, it.timeLocktime)
+                }
+                if (it.heightLockTime != null && heightLock != null) {
+                    heightLock = maxOf(heightLock, it.heightLockTime)
+                }
+            }
+            if (heightLock != null && heightLock > 0) return heightLock
+            if (timeLock != null && timeLock > 0) return timeLock
+        }
+        return fallbackLockTime ?: 0
     }
 
     /**
-     * Implements the PSBT creator role; initializes a PSBT for the given unsigned transaction.
-     *
-     * @param tx unsigned transaction skeleton.
-     * @return the psbt with empty inputs and outputs.
+     * @return the unsigned transaction for this PSBT, or null if time lock cannot be computed
      */
-    public constructor(tx: Transaction) : this(
-        Global(Version, tx.copy(txIn = tx.txIn.map { it.copy(signatureScript = ByteVector.empty, witness = ScriptWitness.empty) }), listOf(), listOf()),
-        tx.txIn.map { Input.PartiallySignedInputWithoutUtxo(null, mapOf(), setOf(), setOf(), setOf(), setOf(), null, mapOf(), null, listOf()) },
-        tx.txOut.map { Output.UnspecifiedOutput(mapOf(), null, mapOf(), listOf()) }
+    public fun getUnsignedTx(): Transaction? = Transaction(
+        version = txVersion ?: 0,
+        txIn = inputs.map { it.toUnsignedTxIn() },
+        txOut = outputs.map { it.txOut },
+        lockTime = computeTimeLock() ?: return null
     )
 
+    public fun getUniqueId(): ByteVector32? {
+        var tx = getUnsignedTx() ?: return null
+        if ((version ?: 0) >= 2) {
+            tx = tx.copy(txIn = tx.txIn.map { it.copy(sequence = 0) })
+        }
+        return tx.txid.value
+    }
+
     /**
-     * Implements the PSBT updater role; adds information about a given segwit utxo.
-     * When you have access to the complete input transaction, you should prefer [[updateWitnessInputTx]].
-     *
-     * @param outPoint utxo being spent.
-     * @param txOut transaction output for the provided outPoint.
-     * @param redeemScript redeem script if known and applicable (when using p2sh-embedded segwit).
-     * @param witnessScript witness script if known and applicable (when using p2wsh).
-     * @param sighashType sighash type if one should be specified.
-     * @param derivationPaths derivation paths for keys used by this utxo.
-     * @return psbt with the matching input updated.
+     * @param other PSBT for the SAME transaction but with possible different information
+     * @return a PSBT with merged inputs and outputs
      */
-    public fun updateWitnessInput(
+    public fun merge(other: Psbt): Either<PsbtError, Psbt> = psbtRun {
+        ensure(getVersion() == other.getVersion()) { PsbtError.UpdateError("cannot add input or output with a different PSBT version") }
+        ensure(getUniqueId() != null && getUniqueId() == other.getUniqueId()) { PsbtError.UpdateError("cannot merge psbt for a different transaction") }
+        this.copy(
+            txVersion = txVersion ?: other.txVersion,
+            xpub = xpub + other.xpub.filterKeys { !xpub.contains(it) },
+            fallbackLockTime = fallbackLockTime ?: other.fallbackLockTime,
+            inputs = inputs.zip(other.inputs).map { it.first.merge(it.second) },
+            outputs = outputs.zip(other.outputs).map { it.first.merge(it.second) },
+            proprietary = proprietary + other.proprietary,
+            unknown = unknown + other.unknown,
+            txModifiable = if (txModifiable != null || other.txModifiable != null) {
+                val ours = txModifiable ?: 0
+                val theirs = other.txModifiable ?: 0
+                (ours and theirs) or ((ours and 4) or (theirs and 4)) // SIGHASH_SINGLE Modifiable (bit 2) needs to be bitwise OR'd
+            } else null
+        )
+    }
+
+    /**
+     * Add an input to this PSBT. This PSBT must be modifiable, the input version must match this PSBT's version, and the input's lock times, if any, must be compatible with
+     * this PSBT's lock times if any.
+     * @param input input to add
+     * @return an updated PSBT
+     */
+    public fun addInput(input: Input): Either<PsbtError, Psbt> = psbtRun {
+        ensure(getVersion() == input.psbtVersion) { PsbtError.UpdateError("cannot add input or output with a different PSBT version") }
+        ensure(inputs.find { it.outPoint == input.outPoint } == null) { PsbtError.UpdateError("duplicate input") }
+
+        if (getVersion() < 2) {
+            return Either.Right(this.copy(inputs = inputs + input.copy(partialSignature = mapOf(), taprootKeySignature = null, taprootScriptSignature = mapOf(), finalScriptSig = null, finalScriptWitness = null)))
+        }
+
+        ensure(txModifiable != null && txModifiable.toInt() and 0x01 != 0) { PsbtError.UpdateError("modifiable bit not set") }
+
+        if (input.timeLocktime != null || input.heightLockTime != null) {
+            val oldTimeLock = computeTimeLock()
+            ensure(oldTimeLock != null) { PsbtError.UpdateError("incompatible time lock") }
+            var timeLockTime: Long? = input.timeLocktime
+            var heightLockTime: Long? = input.heightLockTime
+            var hasSignatures = false
+            inputs.forEach {
+                if (it.timeLocktime != null && it.heightLockTime == null) {
+                    heightLockTime = null
+                    ensure(timeLockTime != null) { PsbtError.UpdateError("incompatible time lock") }
+                } else if (it.timeLocktime == null && it.heightLockTime != null) {
+                    timeLockTime = null
+                    ensure(heightLockTime != null) { PsbtError.UpdateError("incompatible time lock") }
+                }
+                if (it.timeLocktime != null && timeLockTime != null) {
+                    timeLockTime = maxOf(timeLockTime, it.timeLocktime)
+                }
+                if (it.heightLockTime != null && heightLockTime != null) {
+                    heightLockTime = maxOf(heightLockTime, it.heightLockTime)
+                }
+                if (it.hasSignatures()) {
+                    hasSignatures = true
+                }
+            }
+            var newTimeLock = fallbackLockTime ?: 0
+            if (heightLockTime != null && heightLockTime > 0) {
+                newTimeLock = heightLockTime
+            } else if (timeLockTime != null && timeLockTime > 0) {
+                newTimeLock = timeLockTime
+            }
+            if (hasSignatures) {
+                ensure(newTimeLock == oldTimeLock) { PsbtError.UpdateError("incompatible time lock") }
+            }
+        }
+        this.copy(inputs = inputs + input)
+    }
+
+
+    /**
+     * @param output PSBT output. IT's version, if any, must match this PSBT's version.
+     * @return an updated PSBT
+     */
+    public fun addOutput(output: Output): Either<PsbtError, Psbt> = psbtRun {
+        ensure(getVersion() == output.psbtVersion) { PsbtError.UpdateError("incompatible psbt versions") }
+        if (getVersion() < 2) {
+            return Either.Right(this.copy(outputs = outputs + output))
+        }
+        ensure(txModifiable != null && txModifiable.toInt() and 0x02 != 0) { PsbtError.UpdateError("modifiable bit not set") }
+        this.copy(outputs = outputs + output)
+    }
+
+    public fun updateInput(
+        inputIndex: Int,
+        witnessUtxo: TxOut? = null,
+        nonWitnessUtxo: Transaction? = null,
+        redeemScript: List<ScriptElt>? = null,
+        witnessScript: List<ScriptElt>? = null,
+        finalScriptSig: ByteVector? = null,
+        finalScriptWitness: ScriptWitness? = null,
+        ripemd160Preimages: Set<ByteVector> = setOf(),
+        sha256Preimages: Set<ByteVector> = setOf(),
+        hash160Preimages: Set<ByteVector> = setOf(),
+        hash256Preimages: Set<ByteVector> = setOf(),
+        sighashType: Int? = null,
+        bip32Derivation: Map<PublicKey, PublicKeyOrigin> = mapOf(),
+        taprootKeySignature: ByteVector? = null,
+        taprootInternalKey: XonlyPublicKey? = null,
+        taprootBip32Derivation: Map<XonlyPublicKey, XonlyPublicKeyOrigin> = mapOf()
+    ): Either<PsbtError, Psbt> = psbtRun {
+        ensure(inputIndex < inputs.size) { PsbtError.GenericError(IndexOutOfBoundsException()) }
+        nonWitnessUtxo?.let { tx ->
+            ensure(tx.txid == inputs[inputIndex].previousTxId) { PsbtError.UpdateError("non-witness UTXO does not match previous tx id or previous tx output index") }
+            ensure(tx.txOut.size > inputs[inputIndex].previousOutputIndex) { PsbtError.UpdateError("non-witness UTXO does not match previous tx id or previous tx output index") }
+            witnessUtxo?.let { ensure(it == tx.txOut[inputs[inputIndex].previousOutputIndex.toInt()]) { PsbtError.UpdateError("witness utxo does not match non-witness utxo") } }
+            inputs[inputIndex].witnessUtxo?.let { ensure(it == tx.txOut[inputs[inputIndex].previousOutputIndex.toInt()]) { PsbtError.UpdateError("witness utxo does not match non-witness utxo") } }
+        }
+        witnessUtxo?.let { txOut ->
+            inputs[inputIndex].nonWitnessUtxo?.let { ensure(it.txOut[inputs[inputIndex].previousOutputIndex.toInt()] == txOut) { PsbtError.UpdateError("witness utxo does not match non-witness utxo") } }
+        }
+
+        this.copy(
+            inputs = this.inputs.updated(
+                inputIndex,
+                inputs[inputIndex].copy(
+                    witnessUtxo = witnessUtxo ?: inputs[inputIndex].witnessUtxo,
+                    nonWitnessUtxo = nonWitnessUtxo ?: inputs[inputIndex].nonWitnessUtxo,
+                    redeemScript = redeemScript?.let { Script.write(it).byteVector() } ?: inputs[inputIndex].redeemScript,
+                    witnessScript = witnessScript?.let { Script.write(it).byteVector() } ?: inputs[inputIndex].witnessScript,
+                    finalScriptSig = finalScriptSig ?: inputs[inputIndex].finalScriptSig,
+                    finalScriptWitness = finalScriptWitness ?: inputs[inputIndex].finalScriptWitness,
+                    ripemd160Preimages = inputs[inputIndex].ripemd160Preimages + ripemd160Preimages,
+                    sha256Preimages = inputs[inputIndex].sha256Preimages + sha256Preimages,
+                    hash160Preimages = inputs[inputIndex].hash160Preimages + hash160Preimages,
+                    hash256Preimages = inputs[inputIndex].hash256Preimages + hash256Preimages,
+                    sigHashType = sighashType ?: inputs[inputIndex].sigHashType,
+                    bip32Derivation = inputs[inputIndex].bip32Derivation + bip32Derivation,
+                    taprootKeySignature = taprootKeySignature ?: inputs[inputIndex].taprootKeySignature,
+                    taprootInternalKey = taprootInternalKey ?: inputs[inputIndex].taprootInternalKey,
+                    taprootBip32Derivation = inputs[inputIndex].taprootBip32Derivation + taprootBip32Derivation,
+                )))
+    }
+
+    public fun updateInput(
         outPoint: OutPoint,
-        txOut: TxOut,
+        witnessUtxo: TxOut? = null,
+        nonWitnessUtxo: Transaction? = null,
         redeemScript: List<ScriptElt>? = null,
         witnessScript: List<ScriptElt>? = null,
+        finalScriptSig: ByteVector? = null,
+        finalScriptWitness: ScriptWitness? = null,
+        ripemd160Preimages: Set<ByteVector> = setOf(),
+        sha256Preimages: Set<ByteVector> = setOf(),
+        hash160Preimages: Set<ByteVector> = setOf(),
+        hash256Preimages: Set<ByteVector> = setOf(),
         sighashType: Int? = null,
-        derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf(),
+        derivationPaths: Map<PublicKey, PublicKeyOrigin> = mapOf(),
         taprootKeySignature: ByteVector? = null,
         taprootInternalKey: XonlyPublicKey? = null,
-        taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
-    ): Either<UpdateFailure, Psbt> {
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
-        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
-        val updatedInput = when (val input = inputs[inputIndex]) {
-            is Input.PartiallySignedInputWithoutUtxo -> Input.WitnessInput.PartiallySignedWitnessInput(
-                txOut,
-                input.nonWitnessUtxo,
-                sighashType ?: input.sighashType,
-                input.partialSigs,
-                input.derivationPaths + derivationPaths,
-                redeemScript,
-                witnessScript,
-                input.ripemd160,
-                input.sha256,
-                input.hash160,
-                input.hash256,
-                taprootKeySignature ?: input.taprootKeySignature,
-                input.taprootDerivationPaths + taprootDerivationPaths,
-                taprootInternalKey ?: input.taprootInternalKey,
-                input.unknown
-            )
-            is Input.WitnessInput.PartiallySignedWitnessInput -> input.copy(
-                txOut = txOut,
-                redeemScript = redeemScript ?: input.redeemScript,
-                witnessScript = witnessScript ?: input.witnessScript,
-                sighashType = sighashType ?: input.sighashType,
-                derivationPaths = input.derivationPaths + derivationPaths,
-                taprootInternalKey = taprootInternalKey ?: input.taprootInternalKey,
-                taprootDerivationPaths = input.taprootDerivationPaths + taprootDerivationPaths
-            )
-            is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been updated with non-segwit data"))
-            is Input.FinalizedInputWithoutUtxo -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been finalized"))
-            is Input.WitnessInput.FinalizedWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been finalized"))
-            is Input.NonWitnessInput.FinalizedNonWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been finalized"))
-        }
-        return Either.Right(this.copy(inputs = inputs.updated(inputIndex, updatedInput)))
+        taprootDerivationPaths: Map<XonlyPublicKey, XonlyPublicKeyOrigin> = mapOf()
+    ): Either<PsbtError, Psbt> = psbtRun {
+        inputs.indexOfFirst { it.outPoint == outPoint }.also { ensure(it >= 0) { PsbtError.UpdateError("cannot find input for $outPoint") } }
+    }.flatMap {
+        updateInput(
+            it,
+            witnessUtxo,
+            nonWitnessUtxo,
+            redeemScript,
+            witnessScript,
+            finalScriptSig,
+            finalScriptWitness,
+            ripemd160Preimages,
+            sha256Preimages,
+            hash160Preimages,
+            hash256Preimages,
+            sighashType,
+            derivationPaths,
+            taprootKeySignature,
+            taprootInternalKey,
+            taprootDerivationPaths
+        )
     }
 
     /**
-     * Implements the PSBT updater role; adds information about a given segwit utxo.
-     * Note that we always fill the nonWitnessUtxo (see https://github.com/bitcoin/bips/blob/master/bip-0174.mediawiki#cite_note-7).
-     *
-     * @param inputTx transaction containing the utxo.
-     * @param outputIndex index of the utxo in the inputTx.
-     * @param redeemScript redeem script if known and applicable (when using p2sh-embedded segwit).
-     * @param witnessScript witness script if known and applicable (when using p2wsh).
-     * @param sighashType sighash type if one should be specified.
-     * @param derivationPaths derivation paths for keys used by this utxo.
-     * @param taprootInternalKey internal key used by this utxo.
-     * @param taprootDerivationPaths taproot derivation paths for keys used by this utxo.
-     * @return psbt with the matching input updated.
+     * @param tx transaction spent by this PSBT
+     * @return an updated PSBT where all inputs that spend the provided transaction have been updated (both witness utxo and non-witness utxo fields)
      */
-    public fun updateWitnessInputTx(
-        inputTx: Transaction,
-        outputIndex: Int,
-        redeemScript: List<ScriptElt>? = null,
-        witnessScript: List<ScriptElt>? = null,
-        sighashType: Int? = null,
-        derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf(),
-        taprootKeySignature: ByteVector? = null,
-        taprootInternalKey: XonlyPublicKey? = null,
-        taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
-    ): Either<UpdateFailure, Psbt> {
-        if (outputIndex >= inputTx.txOut.size) return Either.Left(UpdateFailure.InvalidInput("output index must exist in the input tx"))
-        val outpoint = OutPoint(inputTx, outputIndex.toLong())
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outpoint }
-        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
-        val updatedInput = when (val input = inputs[inputIndex]) {
-            is Input.PartiallySignedInputWithoutUtxo -> Input.WitnessInput.PartiallySignedWitnessInput(
-                inputTx.txOut[outputIndex],
-                inputTx,
-                sighashType ?: input.sighashType,
-                input.partialSigs,
-                input.derivationPaths + derivationPaths,
-                redeemScript,
-                witnessScript,
-                input.ripemd160,
-                input.sha256,
-                input.hash160,
-                input.hash256,
-                taprootKeySignature ?: input.taprootKeySignature,
-                input.taprootDerivationPaths + taprootDerivationPaths,
-                taprootInternalKey ?: input.taprootInternalKey,
-                input.unknown
-            )
-            is Input.WitnessInput.PartiallySignedWitnessInput -> input.copy(
-                txOut = inputTx.txOut[outputIndex],
-                nonWitnessUtxo = inputTx,
-                redeemScript = redeemScript ?: input.redeemScript,
-                witnessScript = witnessScript ?: input.witnessScript,
-                sighashType = sighashType ?: input.sighashType,
-                derivationPaths = input.derivationPaths + derivationPaths,
-                taprootInternalKey = taprootInternalKey ?: input.taprootInternalKey,
-                taprootDerivationPaths = input.taprootDerivationPaths + taprootDerivationPaths
-            )
-            is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been updated with non-segwit data"))
-            is Input.FinalizedInputWithoutUtxo -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been finalized"))
-            is Input.WitnessInput.FinalizedWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been finalized"))
-            is Input.NonWitnessInput.FinalizedNonWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update segwit input: it has already been finalized"))
+    public fun updateNonWitnessUtxo(tx: Transaction): Either<PsbtError, Psbt> = psbtRun {
+        var updated = this
+        for (i in updated.inputs.indices) {
+            val input = updated.inputs[i]
+            if (input.previousTxId != tx.txid) continue
+            ensure(input.previousOutputIndex < tx.txOut.size) { PsbtError.UpdateError("non-witness UTXO does not match previous tx id or previous tx output index") }
+            input.witnessUtxo?.let { txOut -> ensure(txOut == tx.txOut[input.previousOutputIndex.toInt()]) { PsbtError.UpdateError("non-witness utxo does match spent outpoint but not the current witness utxo") } }
+            updated = updated.copy(inputs = updated.inputs.updated(i, input.copy(nonWitnessUtxo = tx, witnessUtxo = tx.txOut[input.previousOutputIndex.toInt()])))
         }
-        return Either.Right(this.copy(inputs = inputs.updated(inputIndex, updatedInput)))
+        updated
     }
 
-    /**
-     * Implements the PSBT updater role; adds information about a given non-segwit utxo.
-     *
-     * @param inputTx transaction containing the utxo.
-     * @param outputIndex index of the utxo in the inputTx.
-     * @param redeemScript redeem script if known and applicable (when using p2sh).
-     * @param sighashType sighash type if one should be specified.
-     * @param derivationPaths derivation paths for keys used by this utxo.
-     * @return psbt with the matching input updated.
-     */
-    public fun updateNonWitnessInput(
-        inputTx: Transaction,
-        outputIndex: Int,
-        redeemScript: List<ScriptElt>? = null,
-        sighashType: Int? = null,
-        derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf()
-    ): Either<UpdateFailure, Psbt> {
-        if (outputIndex >= inputTx.txOut.size) return Either.Left(UpdateFailure.InvalidInput("output index must exist in the input tx"))
-        val outpoint = OutPoint(inputTx, outputIndex.toLong())
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outpoint }
-        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
-        val updatedInput = when (val input = inputs[inputIndex]) {
-            is Input.PartiallySignedInputWithoutUtxo -> Input.NonWitnessInput.PartiallySignedNonWitnessInput(
-                inputTx,
-                outputIndex,
-                sighashType ?: input.sighashType,
-                input.partialSigs,
-                input.derivationPaths + derivationPaths,
-                redeemScript,
-                input.ripemd160,
-                input.sha256,
-                input.hash160,
-                input.hash256,
-                input.unknown
-            )
-            is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> input.copy(
-                inputTx = inputTx,
-                outputIndex = outputIndex,
-                redeemScript = redeemScript ?: input.redeemScript,
-                sighashType = sighashType ?: input.sighashType,
-                derivationPaths = input.derivationPaths + derivationPaths
-            )
-            is Input.WitnessInput.PartiallySignedWitnessInput -> input.copy(
-                nonWitnessUtxo = inputTx,
-                redeemScript = redeemScript ?: input.redeemScript,
-                sighashType = sighashType ?: input.sighashType,
-                derivationPaths = input.derivationPaths + derivationPaths
-            )
-            is Input.FinalizedInputWithoutUtxo -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update non-segwit input: it has already been finalized"))
-            is Input.WitnessInput.FinalizedWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update non-segwit input: it has already been finalized"))
-            is Input.NonWitnessInput.FinalizedNonWitnessInput -> return Either.Left(UpdateFailure.CannotUpdateInput(inputIndex, "cannot update non-segwit input: it has already been finalized"))
-        }
-        return Either.Right(this.copy(inputs = inputs.updated(inputIndex, updatedInput)))
-    }
+    public fun finalizeInputs(): Either<PsbtError, Psbt> = psbtRun {
 
-    public fun updatePreimageChallenges(outPoint: OutPoint, ripemd160: Set<ByteVector>, sha256: Set<ByteVector>, hash160: Set<ByteVector>, hash256: Set<ByteVector>): Either<UpdateFailure, Psbt> {
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
-        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
-        return updatePreimageChallenges(inputIndex, ripemd160, sha256, hash160, hash256)
-    }
-
-    public fun updatePreimageChallenges(inputIndex: Int, ripemd160: Set<ByteVector>, sha256: Set<ByteVector>, hash160: Set<ByteVector>, hash256: Set<ByteVector>): Either<UpdateFailure, Psbt> {
-        if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
-        val updatedInput = when (val input = inputs[inputIndex]) {
-            is Input.PartiallySignedInputWithoutUtxo -> input.copy(ripemd160 = ripemd160 + input.ripemd160, sha256 = sha256 + input.sha256, hash160 = hash160 + input.hash160, hash256 = hash256 + input.hash256)
-            is Input.WitnessInput.PartiallySignedWitnessInput -> input.copy(ripemd160 = ripemd160 + input.ripemd160, sha256 = sha256 + input.sha256, hash160 = hash160 + input.hash160, hash256 = hash256 + input.hash256)
-            is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> input.copy(ripemd160 = ripemd160 + input.ripemd160, sha256 = sha256 + input.sha256, hash160 = hash160 + input.hash160, hash256 = hash256 + input.hash256)
-            is Input.WitnessInput.FinalizedWitnessInput -> input.copy(ripemd160 = ripemd160 + input.ripemd160, sha256 = sha256 + input.sha256, hash160 = hash160 + input.hash160, hash256 = hash256 + input.hash256)
-            is Input.NonWitnessInput.FinalizedNonWitnessInput -> input.copy(ripemd160 = ripemd160 + input.ripemd160, sha256 = sha256 + input.sha256, hash160 = hash160 + input.hash160, hash256 = hash256 + input.hash256)
-            is Input.FinalizedInputWithoutUtxo -> input.copy(ripemd160 = ripemd160 + input.ripemd160, sha256 = sha256 + input.sha256, hash160 = hash160 + input.hash160, hash256 = hash256 + input.hash256)
-        }
-        return Either.Right(this.copy(inputs = inputs.updated(inputIndex, updatedInput)))
-    }
-
-    /**
-     * Add details for a segwit output.
-     *
-     * @param outputIndex index of the output in the psbt.
-     * @param witnessScript witness script if known and applicable (when using p2wsh).
-     * @param redeemScript redeem script if known and applicable (when using p2sh-embedded segwit).
-     * @param derivationPaths derivation paths for keys used by this output.
-     * @return psbt with the matching output updated.
-     */
-    public fun updateWitnessOutput(
-        outputIndex: Int,
-        witnessScript: List<ScriptElt>? = null,
-        redeemScript: List<ScriptElt>? = null,
-        derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf(),
-        taprootInternalKey: XonlyPublicKey? = null,
-        taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
-    ): Either<UpdateFailure, Psbt> {
-        if (outputIndex >= global.tx.txOut.size) return Either.Left(UpdateFailure.InvalidInput("output index must exist in the global tx"))
-        val updatedOutput = when (val output = outputs[outputIndex]) {
-            is Output.NonWitnessOutput -> return Either.Left(UpdateFailure.CannotUpdateOutput(outputIndex, "cannot update segwit output: it has already been updated with non-segwit data"))
-            is Output.WitnessOutput -> output.copy(
-                witnessScript = witnessScript ?: output.witnessScript,
-                redeemScript = redeemScript ?: output.redeemScript,
-                derivationPaths = output.derivationPaths + derivationPaths,
-                taprootInternalKey = taprootInternalKey ?: output.taprootInternalKey,
-                taprootDerivationPaths = output.taprootDerivationPaths + taprootDerivationPaths
-            )
-            is Output.UnspecifiedOutput -> Output.WitnessOutput(
-                witnessScript,
-                redeemScript,
-                output.derivationPaths + derivationPaths,
-                taprootInternalKey ?: output.taprootInternalKey,
-                output.taprootDerivationPaths + taprootDerivationPaths,
-                output.unknown
-            )
-        }
-        return Either.Right(this.copy(outputs = outputs.updated(outputIndex, updatedOutput)))
-    }
-
-    /**
-     * Add details for a non-segwit output.
-     *
-     * @param outputIndex index of the output in the psbt.
-     * @param redeemScript redeem script if known and applicable (when using p2sh).
-     * @param derivationPaths derivation paths for keys used by this output.
-     * @return psbt with the matching output updated.
-     */
-    public fun updateNonWitnessOutput(
-        outputIndex: Int,
-        redeemScript: List<ScriptElt>? = null,
-        derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf()
-    ): Either<UpdateFailure, Psbt> {
-        if (outputIndex >= global.tx.txOut.size) return Either.Left(UpdateFailure.InvalidInput("output index must exist in the global tx"))
-        val updatedOutput = when (val output = outputs[outputIndex]) {
-            is Output.NonWitnessOutput -> output.copy(
-                redeemScript = redeemScript ?: output.redeemScript,
-                derivationPaths = output.derivationPaths + derivationPaths
-            )
-            is Output.WitnessOutput -> return Either.Left(UpdateFailure.CannotUpdateOutput(outputIndex, "cannot update non-segwit output: it has already been updated with segwit data"))
-            is Output.UnspecifiedOutput -> Output.NonWitnessOutput(redeemScript, output.derivationPaths + derivationPaths, output.unknown)
-        }
-        return Either.Right(this.copy(outputs = outputs.updated(outputIndex, updatedOutput)))
-    }
-
-    /**
-     * Implements the PSBT signer role: sign a given input.
-     * The caller needs to carefully verify that it wants to spend that input, and that the unsigned transaction matches
-     * what it expects.
-     *
-     * @param priv private key used to sign the input.
-     * @param outPoint input that should be signed.
-     * @return the psbt with a partial signature added (other inputs will not be modified).
-     */
-    public fun sign(priv: PrivateKey, outPoint: OutPoint): Either<UpdateFailure, SignPsbtResult> {
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
-        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
-        return sign(priv, inputIndex)
-    }
-
-    /**
-     * Implements the PSBT signer role: sign a given input.
-     * The caller needs to carefully verify that it wants to spend that input, and that the unsigned transaction matches
-     * what it expects.
-     *
-     * @param priv private key used to sign the input.
-     * @param inputIndex index of the input that should be signed.
-     * @return the psbt with a partial signature added (other inputs will not be modified).
-     */
-    public fun sign(priv: PrivateKey, inputIndex: Int): Either<UpdateFailure, SignPsbtResult> {
-        if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
-        val input = inputs[inputIndex]
-        return sign(priv, inputIndex, input, global).map { SignPsbtResult(this.copy(inputs = inputs.updated(inputIndex, it.first)), it.second) }
-    }
-
-    private fun sign(priv: PrivateKey, inputIndex: Int, input: Input, global: Global): Either<UpdateFailure, Pair<Input, ByteVector>> {
-        val txIn = global.tx.txIn[inputIndex]
-        return when (input) {
-            is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotSignInput(inputIndex, "cannot sign: input hasn't been updated with utxo data"))
-            is Input.WitnessInput.PartiallySignedWitnessInput -> {
-                if (input.nonWitnessUtxo != null && input.nonWitnessUtxo.txid != txIn.outPoint.txid) {
-                    Either.Left(UpdateFailure.InvalidNonWitnessUtxo("non-witness utxo does not match unsigned tx input"))
-                } else if (input.nonWitnessUtxo != null && input.nonWitnessUtxo.txOut.size <= txIn.outPoint.index) {
-                    Either.Left(UpdateFailure.InvalidNonWitnessUtxo("non-witness utxo index out of bounds"))
-                } else if (!Script.isNativeWitnessScript(input.txOut.publicKeyScript) && !Script.isPayToScript(input.txOut.publicKeyScript.toByteArray())) {
-                    Either.Left(UpdateFailure.InvalidWitnessUtxo("witness utxo must use native segwit or P2SH embedded segwit"))
-                } else {
-                    signWitness(priv, inputIndex, input, global)
+        fun finalize(input: Input): Input {
+            var result = input
+            val txOut = result.getUtxo().getOrElse { throw PsbtException(it) }
+            when {
+                Script.isPay2pkh(txOut.publicKeyScript.toByteArray()) -> {
+                    ensure(input.finalScriptSig != null) { PsbtError.MissingInputs("missing signature script") }
                 }
-            }
-            is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> {
-                if (input.inputTx.txid != txIn.outPoint.txid) {
-                    Either.Left(UpdateFailure.InvalidNonWitnessUtxo("non-witness utxo does not match unsigned tx input"))
-                } else if (input.inputTx.txOut.size <= txIn.outPoint.index) {
-                    Either.Left(UpdateFailure.InvalidNonWitnessUtxo("non-witness utxo index out of bounds"))
-                } else {
-                    signNonWitness(priv, inputIndex, input, global)
-                }
-            }
-            is Input.FinalizedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotSignInput(inputIndex, "cannot sign: input has already been finalized"))
-            is Input.WitnessInput.FinalizedWitnessInput -> Either.Left(UpdateFailure.CannotSignInput(inputIndex, "cannot sign: input has already been finalized"))
-            is Input.NonWitnessInput.FinalizedNonWitnessInput -> Either.Left(UpdateFailure.CannotSignInput(inputIndex, "cannot sign: input has already been finalized"))
 
-        }
-    }
+                Script.isPay2sh(txOut.publicKeyScript.toByteArray()) -> {
+                    ensure(input.redeemScript != null) { PsbtError.UpdateError("missing redeem script") }
+                    ensure(txOut.publicKeyScript == Script.write(Script.pay2sh(input.redeemScript!!.toByteArray())).byteVector()) { PsbtError.UpdateError("pubkey script mismatch") }
+                    when {
+                        Script.isPay2wpkh(input.redeemScript.toByteArray()) -> {
+                            val scriptSig = listOf(OP_PUSHDATA(input.redeemScript))
+                            ensure(input.finalScriptWitness != null) { PsbtError.MissingInputs("missing script witness") }
+                            result = result.copy(finalScriptSig = Script.write(scriptSig).byteVector())
+                        }
 
-    private fun signNonWitness(priv: PrivateKey, inputIndex: Int, input: Input.NonWitnessInput.PartiallySignedNonWitnessInput, global: Global): Either<UpdateFailure, Pair<Input.NonWitnessInput.PartiallySignedNonWitnessInput, ByteVector>> {
-        val txIn = global.tx.txIn[inputIndex]
-        val redeemScript = when (input.redeemScript) {
-            null -> runCatching {
-                Script.parse(input.inputTx.txOut[txIn.outPoint.index.toInt()].publicKeyScript)
-            }.getOrElse {
-                return Either.Left(UpdateFailure.InvalidNonWitnessUtxo("failed to parse redeem script"))
-            }
-            else -> {
-                // If a redeem script is provided in the partially signed input, the utxo must be a p2sh for that script.
-                val p2sh = Script.write(Script.pay2sh(input.redeemScript))
-                if (!input.inputTx.txOut[txIn.outPoint.index.toInt()].publicKeyScript.contentEquals(p2sh)) {
-                    return Either.Left(UpdateFailure.InvalidNonWitnessUtxo("redeem script does not match non-witness utxo scriptPubKey"))
-                } else {
-                    input.redeemScript
-                }
-            }
-        }
-        val sig = ByteVector(global.tx.signInput(inputIndex, redeemScript, input.sighashType ?: SigHash.SIGHASH_ALL, input.amount, SigVersion.SIGVERSION_BASE, priv))
-        return Either.Right(Pair(input.copy(partialSigs = input.partialSigs + (priv.publicKey() to sig)), sig))
-    }
+                        Script.isPay2wsh(input.redeemScript.toByteArray()) -> {
+                            ensure(input.witnessScript != null) { PsbtError.MissingInputs("missing witness script") }
+                            ensure(input.redeemScript == Script.write(Script.pay2wsh(input.witnessScript!!.toByteArray())).byteVector()) { PsbtError.UpdateError("pubkey script mismatch") }
+                            ensure(input.finalScriptWitness != null) { PsbtError.MissingInputs("missing script witness") }
+                            val scriptSig = listOf(OP_PUSHDATA(input.redeemScript))
+                            result = result.copy(finalScriptSig = Script.write(scriptSig).byteVector())
+                        }
 
-    private fun signWitness(priv: PrivateKey, inputIndex: Int, input: Input.WitnessInput.PartiallySignedWitnessInput, global: Global): Either<UpdateFailure, Pair<Input.WitnessInput.PartiallySignedWitnessInput, ByteVector>> {
-        val pubkeyScript = runCatching {
-            Script.parse(input.txOut.publicKeyScript)
-        }.getOrElse {
-            return Either.Left(UpdateFailure.InvalidWitnessUtxo("failed to parse pubkeyScript"))
-        }
-
-        fun signP2wpkh(program: List<ScriptElt>): Either<UpdateFailure, Pair<Input.WitnessInput.PartiallySignedWitnessInput, ByteVector>> {
-            val pubkeyHash = (program[1] as OP_PUSHDATA).data.toByteArray()
-            val signingScript = Script.pay2pkh(pubkeyHash)
-            val sig = ByteVector(global.tx.signInput(inputIndex, signingScript, input.sighashType ?: SigHash.SIGHASH_ALL, input.amount, SigVersion.SIGVERSION_WITNESS_V0, priv))
-            return Either.Right(Pair(input.copy(partialSigs = input.partialSigs + (priv.publicKey() to sig)), sig))
-        }
-
-        return when {
-            Script.isPay2wpkh(pubkeyScript) -> signP2wpkh(pubkeyScript)
-            Script.isPay2wsh(pubkeyScript) -> when {
-                input.witnessScript == null -> Either.Left(UpdateFailure.InvalidWitnessUtxo("missing witness script"))
-                pubkeyScript != Script.pay2wsh(input.witnessScript) -> Either.Left(UpdateFailure.InvalidWitnessUtxo("witness script does not match redeemScript or scriptPubKey"))
-                else -> {
-                    val sig = ByteVector(global.tx.signInput(inputIndex, input.witnessScript, input.sighashType ?: SigHash.SIGHASH_ALL, input.amount, SigVersion.SIGVERSION_WITNESS_V0, priv))
-                    Either.Right(Pair(input.copy(partialSigs = input.partialSigs + (priv.publicKey() to sig)), sig))
-                }
-            }
-            Script.isPay2tr(pubkeyScript) -> when (input.taprootInternalKey) {
-                null -> Either.Left(UpdateFailure.InvalidWitnessUtxo("missing taproot internal key"))
-                else -> {
-                    // When spending taproot inputs, we include *all* of the transaction's inputs in the signed hash.
-                    val spentOutputs = SpentOutputs(this.inputs.mapIndexedNotNull { idx, txIn -> txIn.witnessUtxo ?: txIn.nonWitnessUtxo?.txOut?.get(this.global.tx.txIn[idx].outPoint.index.toInt()) })
-                    if (spentOutputs.size != this.inputs.size) {
-                        Either.Left(UpdateFailure.InvalidInput("missing txOut for one of our inputs"))
-                    } else {
-                        val sighashType = input.sighashType ?: SigHash.SIGHASH_DEFAULT
-                        val sig = global.tx.signInputTaprootKeyPath(priv, inputIndex, spentOutputs, sighashType, null)
-                        // BIP-341: a 64-byte signature implies SIGHASH_DEFAULT, and a 65-byte signature whose last byte is
-                        // 0x00 is invalid (see Script.sigHashType) - that rule exists to prevent malleating 64-byte
-                        // signatures into 65-byte ones. So we must only append the byte for non-default sighash types.
-                        val sigAndSighashType = if (sighashType != SigHash.SIGHASH_DEFAULT) sig.concat(sighashType.toByte()) else sig
-                        Either.Right(Pair(input.copy(taprootKeySignature = sigAndSighashType), sigAndSighashType))
+                        else -> {
+                            ensure(result.finalScriptSig != null) { PsbtError.MissingInputs("missing signature script") }
+                        }
                     }
                 }
+
+                Script.isPay2wpkh(txOut.publicKeyScript.toByteArray()) -> {
+                    ensure(input.finalScriptWitness != null) { PsbtError.MissingInputs("missing final script witness") }
+                }
+
+                Script.isPay2wsh(txOut.publicKeyScript.toByteArray()) -> {
+                    ensure(input.finalScriptWitness != null) { PsbtError.MissingInputs("missing final script witness") }
+                    input.witnessScript?.let {
+                        ensure(txOut.publicKeyScript == Script.write(Script.pay2wsh(input.witnessScript)).byteVector()) { PsbtError.UpdateError("pubkey script mismatch") }
+                    }
+                }
+
+                Script.isPay2tr(txOut.publicKeyScript.toByteArray()) -> {
+                    ensure(input.finalScriptWitness != null) { PsbtError.MissingInputs("missing final script witness") }
+                }
+
+                txOut.publicKeyScript == Script.write(Script.pay2anchor).byteVector() -> {
+                    result = result.copy(finalScriptWitness = Script.witnessPay2anchor)
+                }
+
+                else -> throw PsbtException(PsbtError.SigningError("unsupported input type"))
             }
-            Script.isPay2sh(pubkeyScript) -> when {
-                input.redeemScript == null -> Either.Left(UpdateFailure.InvalidWitnessUtxo("missing redeem script"))
-                pubkeyScript != Script.pay2sh(input.redeemScript) -> Either.Left(UpdateFailure.InvalidWitnessUtxo("redeem script does not match witness utxo scriptPubKey"))
-                Script.isPay2wpkh(input.redeemScript) -> signP2wpkh(input.redeemScript)
-                Script.isPay2wsh(input.redeemScript) -> when {
-                    input.witnessScript == null -> Either.Left(UpdateFailure.InvalidWitnessUtxo("missing witness script"))
-                    input.redeemScript != Script.pay2wsh(input.witnessScript) -> Either.Left(UpdateFailure.InvalidWitnessUtxo("witness script does not match redeemScript or scriptPubKey"))
+            return result.copy(redeemScript = null, witnessScript = null, partialSignature = mapOf(), bip32Derivation = mapOf(), taprootBip32Derivation = mapOf(), sigHashType = null)
+        }
+
+        this.copy(inputs = this.inputs.map { finalize(it) })
+    }
+
+    public fun getInput(i: Int): Either<PsbtError, Input> = psbtRun { inputs[i] }
+
+    public fun getInput(outPoint: OutPoint): Either<PsbtError, Input> = psbtRun {
+        val i = inputs.indexOfFirst { it.outPoint == outPoint }.also { ensure(it >= 0) { PsbtError.UpdateError("cannot find input for $outPoint") } }
+        inputs[i]
+    }
+
+    public fun sign(outPoint: OutPoint, priv: PrivateKey): Either<PsbtError, Pair<Psbt, ByteArray>> = psbtRun {
+        inputs.indexOfFirst { it.outPoint == outPoint }.also { ensure(it >= 0) { PsbtError.UpdateError("cannot find input for $outPoint") } }
+    }.flatMap { sign(it, priv) }
+
+
+    /**
+     * Sign a PSBT input. Supports BIP84 and BIP86 inputs only. For other types of inputs you will have to generate signatures and script witness manually.
+     *
+     * @param i input index
+     * @param priv private key
+     * @return a PSBT with the corresponding input signed if the private key matches the input utxo, and the signature
+     */
+    public fun sign(i: Int, priv: PrivateKey, sighashType: Int? = null, doFinalize: Boolean = false): Either<PsbtError, Pair<Psbt, ByteArray>> = psbtRun {
+        val input = inputs[i]
+        if (sighashType != null && inputs[i].sigHashType != null) ensure(sighashType == inputs[i].sigHashType) { PsbtError.SigningError("input sighash does not match provided sighash") }
+        val txOut = input.getUtxo().getOrElse { throw PsbtException(it) }
+        val sigHash = sighashType ?: inputs[i].sigHashType ?: if (Script.isPay2tr(txOut.publicKeyScript.toByteArray())) SIGHASH_DEFAULT else SIGHASH_ALL
+        val unsignedTx = getUnsignedTx() ?: throw PsbtException(PsbtError.MissingInputs("cannot compute unsigned tx"))
+        if (SigHash.isHashSingle(sigHash)) {
+            ensure(i < unsignedTx.txOut.size) { PsbtError.SigningError("SIGHASH_SINGLE with not enough outputs") }
+        }
+
+        fun finalizeInput(i: Input) = if (!doFinalize) i else i.copy(redeemScript = null, witnessScript = null, partialSignature = mapOf(), bip32Derivation = mapOf(), taprootBip32Derivation = mapOf(), sigHashType = null)
+
+        val (signedInput, sig) = when {
+            Script.isPay2pkh(txOut.publicKeyScript.toByteArray()) -> {
+                ensure(input.nonWitnessUtxo != null) { PsbtError.MissingInputs("missing non-witness utxo") }
+                val pub = priv.publicKey()
+                ensure(txOut.publicKeyScript == Script.write(Script.pay2pkh(pub)).byteVector()) { PsbtError.UpdateError("pubkey script mismatch for input $i") }
+                val sig = unsignedTx.signInput(i, txOut.publicKeyScript, sigHash, priv)
+                val sigScript = listOf(OP_PUSHDATA(sig), OP_PUSHDATA(pub))
+                input.copy(finalScriptSig = Script.write(sigScript).byteVector()) to sig
+            }
+
+            Script.isPay2sh(txOut.publicKeyScript.toByteArray()) -> {
+                ensure(input.redeemScript != null) { PsbtError.UpdateError("pubkey script mismatch for input $i") }
+                ensure(txOut.publicKeyScript == Script.write(Script.pay2sh(input.redeemScript!!.toByteArray())).byteVector()) { PsbtError.UpdateError("pubkey script mismatch for input $i") }
+                val pub = priv.publicKey()
+                when {
+                    Script.isPay2wpkh(input.redeemScript.toByteArray()) -> {
+                        val sig = unsignedTx.signInput(i, Script.pay2pkh(pub), sigHash, txOut.amount, SigVersion.SIGVERSION_WITNESS_V0, priv)
+                        val witness = Script.witnessPay2wpkh(pub, sig.byteVector())
+                        val scriptSig = listOf(OP_PUSHDATA(input.redeemScript))
+                        input.copy(finalScriptWitness = witness, finalScriptSig = Script.write(scriptSig).byteVector()) to sig
+                    }
+
+                    Script.isPay2wsh(input.redeemScript.toByteArray()) -> {
+                        ensure(input.witnessScript != null) { PsbtError.MissingInputs("missing witness script") }
+                        ensure(input.redeemScript == Script.write(Script.pay2wsh(input.witnessScript!!.toByteArray())).byteVector()) { PsbtError.UpdateError("pubkey script mismatch for input $i") }
+                        val sig = unsignedTx.signInput(i, input.witnessScript, sigHash, txOut.amount, SigVersion.SIGVERSION_WITNESS_V0, priv)
+                        val scriptSig = listOf(OP_PUSHDATA(input.redeemScript))
+                        input.copy(partialSignature = input.partialSignature + (pub to sig.byteVector()), finalScriptSig = Script.write(scriptSig).byteVector()) to sig
+                    }
+
                     else -> {
-                        val sig = ByteVector(global.tx.signInput(inputIndex, input.witnessScript, input.sighashType ?: SigHash.SIGHASH_ALL, input.amount, SigVersion.SIGVERSION_WITNESS_V0, priv))
-                        Either.Right(Pair(input.copy(partialSigs = input.partialSigs + (priv.publicKey() to sig)), sig))
+                        ensure(input.nonWitnessUtxo != null) { PsbtError.MissingInputs("missing non-witness utxo") }
+                        val sig = unsignedTx.signInput(i, input.redeemScript, sigHash, priv)
+                        input.copy(partialSignature = input.partialSignature + (pub to sig.byteVector())) to sig
                     }
                 }
-                else -> Either.Left(UpdateFailure.InvalidWitnessUtxo("redeem script is not a supported segwit witness program"))
             }
-            else -> {
-                val script = input.witnessScript ?: input.redeemScript ?: pubkeyScript
-                val sig = ByteVector(global.tx.signInput(inputIndex, script, input.sighashType ?: SigHash.SIGHASH_ALL, input.amount, SigVersion.SIGVERSION_WITNESS_V0, priv))
-                Either.Right(Pair(input.copy(partialSigs = input.partialSigs + (priv.publicKey() to sig)), sig))
+
+            Script.isPay2wpkh(txOut.publicKeyScript.toByteArray()) -> {
+                val pub = priv.publicKey()
+                ensure(txOut.publicKeyScript == Script.write(Script.pay2wpkh(pub)).byteVector()) { PsbtError.UpdateError("pubkey script mismatch for input $i") }
+                val sig = unsignedTx.signInput(i, Script.pay2pkh(pub), sigHash, txOut.amount, SigVersion.SIGVERSION_WITNESS_V0, priv)
+                val witness = Script.witnessPay2wpkh(pub, sig.byteVector())
+                input.copy(finalScriptWitness = witness) to sig
             }
+
+            Script.isPay2wsh(txOut.publicKeyScript.toByteArray()) && input.witnessScript != null -> {
+                ensure(txOut.publicKeyScript == Script.write(Script.pay2wsh(input.witnessScript)).byteVector()) { PsbtError.UpdateError("pubkey script mismatch for input $i") }
+                val sig = unsignedTx.signInput(i, input.witnessScript, sigHash, txOut.amount, SigVersion.SIGVERSION_WITNESS_V0, priv)
+                val pub = priv.publicKey()
+                input.copy(partialSignature = input.partialSignature + (pub to sig.byteVector())) to sig
+            }
+
+            Script.isPay2tr(txOut.publicKeyScript.toByteArray()) -> {
+                val pub = priv.publicKey().xOnly()
+                ensure(txOut.publicKeyScript == Script.write(Script.pay2tr(pub, Crypto.TaprootTweak.KeyPathTweak)).byteVector()) { PsbtError.UpdateError("pubkey script mismatch for input $i") }
+                val spent = inputs.map { it.getUtxo().getOrElse { throw PsbtException(it) } }
+                val sig = unsignedTx.signInputTaprootKeyPath(priv, i, spent, sigHash, null)
+                val witness = Script.witnessKeyPathPay2tr(sig, sigHash)
+                input.copy(finalScriptWitness = witness, taprootKeySignature = if (sigHash == SIGHASH_DEFAULT) sig else sig.concat(sigHash.toByte())) to sig.toByteArray()
+            }
+
+            txOut.publicKeyScript == Script.write(Script.pay2anchor).byteVector() -> {
+                input.copy(finalScriptWitness = Script.witnessPay2anchor) to ByteArray(0)
+            }
+
+            else -> throw PsbtException(PsbtError.SigningError("unsupported input type"))
         }
+
+        this.copy(inputs = inputs.updated(i, finalizeInput(signedInput))) to sig
     }
 
-    /**
-     * Implements the PSBT finalizer role: finalizes a given segwit input.
-     * This will clear all fields from the input except the utxo, scriptSig, scriptWitness and unknown entries.
-     *
-     * @param outPoint input that should be finalized.
-     * @param scriptWitness witness script.
-     * @return a psbt with the given input finalized.
-     */
-    public fun finalizeWitnessInput(outPoint: OutPoint, scriptWitness: ScriptWitness): Either<UpdateFailure, Psbt> {
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
-        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
-        return finalizeWitnessInput(inputIndex, scriptWitness)
-    }
-
-    /**
-     * Implements the PSBT finalizer role: finalizes a given segwit input.
-     * This will clear all fields from the input except the utxo, scriptSig, scriptWitness and unknown entries.
-     *
-     * @param inputIndex index of the input that should be finalized.
-     * @param scriptWitness witness script.
-     * @return a psbt with the given input finalized.
-     */
-    public fun finalizeWitnessInput(inputIndex: Int, scriptWitness: ScriptWitness): Either<UpdateFailure, Psbt> {
-        if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
-        return when (val input = inputs[inputIndex]) {
-            is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is missing utxo details"))
-            is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is a non-segwit input"))
-            is Input.WitnessInput.PartiallySignedWitnessInput -> {
-                val scriptSig = input.redeemScript?.let { script -> listOf(OP_PUSHDATA(Script.write(script))) } // p2sh-embedded segwit
-                val finalizedInput = Input.WitnessInput.FinalizedWitnessInput(input.txOut, input.nonWitnessUtxo, scriptWitness, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, input.unknown)
-                Either.Right(this.copy(inputs = this.inputs.updated(inputIndex, finalizedInput)))
-            }
-            else -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, ("cannot finalize: input has already been finalized")))
-        }
-    }
-
-    /**
-     * Implements the PSBT finalizer role: finalizes a given non-segwit input.
-     * This will clear all fields from the input except the utxo, scriptSig and unknown entries.
-     *
-     * @param outPoint input that should be finalized.
-     * @param scriptSig signature script.
-     * @return a psbt with the given input finalized.
-     */
-    public fun finalizeNonWitnessInput(outPoint: OutPoint, scriptSig: List<ScriptElt>): Either<UpdateFailure, Psbt> {
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
-        if (inputIndex < 0) return Either.Left(UpdateFailure.InvalidInput("psbt transaction does not spend the provided outpoint"))
-        return finalizeNonWitnessInput(inputIndex, scriptSig)
-    }
-
-    /**
-     * Implements the PSBT finalizer role: finalizes a given non-segwit input.
-     * This will clear all fields from the input except the utxo, scriptSig and unknown entries.
-     *
-     * @param inputIndex index of the input that should be finalized.
-     * @param scriptSig signature script.
-     * @return a psbt with the given input finalized.
-     */
-    public fun finalizeNonWitnessInput(inputIndex: Int, scriptSig: List<ScriptElt>): Either<UpdateFailure, Psbt> {
-        if (inputIndex >= inputs.size) return Either.Left(UpdateFailure.InvalidInput("input index must exist in the input tx"))
-        return when (val input = inputs[inputIndex]) {
-            is Input.PartiallySignedInputWithoutUtxo -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is missing utxo details"))
-            is Input.WitnessInput.PartiallySignedWitnessInput -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, "cannot finalize: input is a segwit input"))
-            is Input.NonWitnessInput.PartiallySignedNonWitnessInput -> {
-                val finalizedInput = Input.NonWitnessInput.FinalizedNonWitnessInput(input.inputTx, input.outputIndex, scriptSig, input.ripemd160, input.sha256, input.hash160, input.hash256, input.unknown)
-                Either.Right(this.copy(inputs = this.inputs.updated(inputIndex, finalizedInput)))
-            }
-            else -> Either.Left(UpdateFailure.CannotFinalizeInput(inputIndex, ("cannot finalize: input has already been finalized")))
-        }
-    }
-
-    /**
-     * Implements the PSBT extractor role: extracts a valid transaction from the psbt data.
-     *
-     * @return a fully signed, ready-to-broadcast transaction.
-     */
-    public fun extract(): Either<UpdateFailure, Transaction> {
-        val (finalTxsIn, utxos) = global.tx.txIn.zip(inputs).map { (txIn, input) ->
-            val finalTxIn = txIn.copy(
-                witness = input.scriptWitness ?: ScriptWitness.empty,
-                signatureScript = input.scriptSig?.let { ByteVector(Script.write(it)) } ?: ByteVector.empty
+    public fun updateOutput(
+        outputIndex: Int,
+        redeemScript: ByteArray? = null,
+        witnessScript: ByteArray? = null,
+        bip32Derivation: Map<PublicKey, PublicKeyOrigin> = mapOf(),
+        taprootInternalKey: XonlyPublicKey? = null,
+        taprootTree: ScriptTree? = null,
+        taprootBip32Derivation: Map<XonlyPublicKey, XonlyPublicKeyOrigin> = mapOf()
+    ): Either<PsbtError, Psbt> = psbtRun {
+        copy(
+            outputs = outputs.updated(
+                outputIndex, outputs[outputIndex].copy(
+                    redeemScript = redeemScript?.byteVector() ?: outputs[outputIndex].redeemScript,
+                    witnessScript = witnessScript?.byteVector() ?: outputs[outputIndex].witnessScript,
+                    bip32Derivation = outputs[outputIndex].bip32Derivation + bip32Derivation,
+                    taprootInternalKey = taprootInternalKey ?: outputs[outputIndex].taprootInternalKey,
+                    taprootTree = taprootTree ?: outputs[outputIndex].taprootTree,
+                    taprootBip32Derivation = outputs[outputIndex].taprootBip32Derivation + taprootBip32Derivation,
+                )
             )
-            val utxo = when (input) {
-                is Input.NonWitnessInput.FinalizedNonWitnessInput -> {
-                    if (input.inputTx.txid != txIn.outPoint.txid) return Either.Left(UpdateFailure.CannotExtractTx("non-witness utxo does not match unsigned tx input"))
-                    if (input.inputTx.txOut.size <= txIn.outPoint.index) return Either.Left(UpdateFailure.CannotExtractTx("non-witness utxo index out of bounds"))
-                    input.inputTx.txOut[txIn.outPoint.index.toInt()]
-                }
-                is Input.WitnessInput.FinalizedWitnessInput -> input.txOut
-                else -> return Either.Left(UpdateFailure.CannotExtractTx("some utxos are missing"))
-            }
-            Pair(finalTxIn, txIn.outPoint to utxo)
-        }.unzip()
-        val finalTx = global.tx.copy(txIn = finalTxsIn)
-        return try {
-            finalTx.correctlySpends(utxos.toMap(), ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS)
-            Either.Right(finalTx)
-        } catch (_: Exception) {
-            Either.Left(UpdateFailure.CannotExtractTx("extracted transaction doesn't pass standard script validation"))
-        }
+        )
     }
 
     /**
-     * Compute the fees paid by the PSBT.
-     * Note that if some inputs have not been updated yet, the fee cannot be computed.
+     * @return fees for this PSBT if UTXOs have been set for all inputs, or null
      */
     public fun computeFees(): Satoshi? {
-        val inputAmounts = inputs.map { input ->
-            when (input) {
-                is Input.WitnessInput -> input.amount
-                is Input.NonWitnessInput -> input.amount
-                else -> null
-            }
-        }
-        return when {
-            inputAmounts.any { it == null } -> null
-            else -> {
-                val amountOut = global.tx.txOut.sumOf { it.amount.sat }.toSatoshi()
-                val amountIn = inputAmounts.filterNotNull().sumOf { it.sat }.toSatoshi()
-                amountIn - amountOut
-            }
-        }
+        val spent = inputs.map { it.getUtxo().right?.amount ?: return null }.sumInRange() ?: return null
+        val sent = outputs.map { it.amount }.sumInRange() ?: return null
+        return spent - sent
     }
 
-    public fun getInput(outPoint: OutPoint): Input? {
-        val inputIndex = global.tx.txIn.indexOfFirst { it.outPoint == outPoint }
-        return if (inputIndex >= 0) inputs[inputIndex] else null
+    /**
+     * @return a signed transaction for this PSBT if all inputs are signed, the signed transaction is valid, and spends its inputs.
+     */
+    public fun extract(): Either<PsbtError, Transaction> = psbtRun {
+        val signed = Transaction(
+            version = txVersion ?: 0,
+            txIn = inputs.map { it.toSignedTxIn() ?: throw PsbtException(PsbtError.ExtractError("some inputs are not signed")) },
+            txOut = outputs.map { it.txOut },
+            lockTime = computeTimeLock() ?: throw PsbtException(PsbtError.ExtractError("cannot compute time lock"))
+        )
+        ensure(!signed.isCoinbase()) { PsbtError.ExtractError("transaction cannot be a coinbase transaction") }
+        signed.validate()
+        val utxos = inputs.map { it.outPoint to it.getUtxo().getOrElse { throw PsbtException(it) } }.toMap()
+        val spent = utxos.values.map { it.amount }.sumInRange() ?: throw PsbtException(PsbtError.ExtractError("input amounts out of range"))
+        val sent = signed.txOut.map { it.amount }.sumInRange() ?: throw PsbtException(PsbtError.ExtractError("output amounts out of range"))
+        ensure(spent >= sent) { PsbtError.ExtractError("negative fees") }
+        signed.correctlySpends(utxos, ScriptFlags.STANDARD_SCRIPT_VERIFY_FLAGS)
+        signed
     }
 
-    public fun getInput(inputIndex: Int): Input? {
-        return if (0 <= inputIndex && inputIndex < inputs.size) inputs[inputIndex] else null
+    public fun write(output: IoOutput) {
+        Pack.writeInt32BE(0x70736274, output)
+        output.write(0xff)
+
+        // global map
+        if (getVersion() < 2) {
+            output.writeKeyValue(PSBT_GLOBAL_UNSIGNED_TX, byteArrayOf(), Transaction.write(getUnsignedTx()!!)) // unsigned tx is always computable for PSBT v0
+        }
+        xpub.entries.sortedWith { a, b -> LexicographicalOrdering.compare(a.key.extendedPublicKey.publicKey, b.key.extendedPublicKey.publicKey) }.forEach { entry ->
+            val keyData = run {
+                val buffer = ByteArrayOutput()
+                Pack.writeInt32BE(entry.key.prefix.toInt(), buffer)
+                entry.key.extendedPublicKey.write(buffer)
+                buffer.toByteArray()
+            }
+            output.writeKeyValue(PSBT_GLOBAL_XPUB, keyData, entry.value.write())
+        }
+        if (getVersion() >= 2) {
+            txVersion?.let { output.writeInt32(PSBT_GLOBAL_TX_VERSION, it.toInt()) }
+            fallbackLockTime?.let { output.writeInt32(PSBT_GLOBAL_FALLBACK_LOCKTIME, it.toInt()) }
+            output.writeCompact(PSBT_GLOBAL_INPUT_COUNT, inputs.size)
+            output.writeCompact(PSBT_GLOBAL_OUTPUT_COUNT, outputs.size)
+            txModifiable?.let { output.writeKeyValue(PSBT_GLOBAL_TX_MODIFIABLE, byteArrayOf(), byteArrayOf(it)) }
+        }
+        if (getVersion() > 0) {
+            version?.let { output.writeInt32(PSBT_GLOBAL_VERSION, it) }
+        }
+        proprietary.forEach { output.writeGeneric(it) }
+        unknown.forEach { output.writeGeneric(it) }
+        BtcSerializer.writeVarint(0, output)
+
+        inputs.forEach { it.write(output) }
+        outputs.forEach { it.write(output) }
+    }
+
+    public fun write(): ByteArray {
+        val bos = ByteArrayOutput()
+        write(bos)
+        return bos.toByteArray()
     }
 
     public companion object {
-
-        /** Only version 0 is supported for now. */
-        public const val Version: Long = 0
+        /**
+         * Build a PSBT v2 from a bitcoin transaction
+         * @param tx bitcoin transaction
+         */
+        public fun build(tx: Transaction): Either<PsbtError, Psbt> = build(2, tx)
 
         /**
-         * Implements the PSBT combiner role: combines multiple psbts for the same unsigned transaction.
-         *
-         * @param psbts partially signed bitcoin transactions to combine.
-         * @return a psbt that contains data from all the input psbts.
+         * Build a PSBT from a bitcoin transaction.
+         * @param version PSBT version. MUST BE null (unspecified, equivalent to 0), 0 or 2
          */
-        @JvmStatic
-        public fun combine(vararg psbts: Psbt): Either<UpdateFailure, Psbt> {
-            return when {
-                psbts.map { it.global.tx.txid }.toSet().size != 1 -> Either.Left(UpdateFailure.CannotCombine("cannot combine psbts for distinct transactions"))
-                psbts.map { it.inputs.size }.toSet() != setOf(psbts[0].global.tx.txIn.size) -> Either.Left(UpdateFailure.CannotCombine("some psbts have an invalid number of inputs"))
-                psbts.map { it.outputs.size }.toSet() != setOf(psbts[0].global.tx.txOut.size) -> Either.Left(UpdateFailure.CannotCombine("some psbts have an invalid number of outputs"))
-                else -> {
-                    val global = psbts[0].global.copy(
-                        unknown = combineUnknown(psbts.map { it.global.unknown }),
-                        extendedPublicKeys = combineExtendedPublicKeys(psbts.map { it.global.extendedPublicKeys })
-                    )
-                    val combined = Psbt(
-                        global,
-                        global.tx.txIn.indices.map { i -> combineInput(global.tx.txIn[i], psbts.map { it.inputs[i] }) },
-                        global.tx.txOut.indices.map { i -> combineOutput(psbts.map { it.outputs[i] }) }
-                    )
-                    Either.Right(combined)
+        public fun build(version: Int?, tx: Transaction): Either<PsbtError, Psbt> = psbtRun {
+            Psbt(
+                version = version.also { ensure(version == null || version == 0 || version == 2) { PsbtError.ParseError("invalid PSBT version $version") } },
+                txVersion = tx.version,
+                fallbackLockTime = tx.lockTime,
+                inputs = tx.txIn.map {
+                    Input(psbtVersion = version ?: 0, previousTxId = it.outPoint.txid, previousOutputIndex = it.outPoint.index, sequence = it.sequence)
+                },
+                outputs = tx.txOut.map {
+                    Output(psbtVersion = version ?: 0, amount = it.amount, script = it.publicKeyScript)
                 }
-            }
+            )
         }
 
-        private fun combineUnknown(unknowns: List<List<DataEntry>>): List<DataEntry> = unknowns.flatten().associateBy { it.key }.values.toList()
+        private fun readInternal(ioInput: IoInput): Psbt {
+            val magic = Pack.int32BE(ioInput)
+            if (magic != 0x70736274) throw PsbtException(PsbtError.ParseError("invalid magic number"))
+            val check = ioInput.read()
+            if (check != 0xff) throw PsbtException(PsbtError.ParseError("invalid magic number"))
+            var unsignedTx: Transaction? = null
+            var inputCount = 0
+            var outputCount = 0
 
-        private fun combineExtendedPublicKeys(keys: List<List<ExtendedPublicKeyWithMaster>>): List<ExtendedPublicKeyWithMaster> = keys.flatten().associateBy { it.extendedPublicKey }.values.toList()
+            fun readGlobalMap(): Psbt {
+                val xpub = mutableMapOf<ExtendedPublicKeyWithMaster, PublicKeyOrigin>()
+                var txVersion: Long? = null
+                var fallbackLockTime: Long? = null
+                var txModifiable: Byte? = null
+                var version: Int? = null
+                val proprietary = mutableSetOf<Generic>()
+                val unknown = mutableSetOf<Generic>()
+                var foundTxVersion = false
+                var foundFallbackLockTime = false
+                var foundInputCount = false
+                var foundOutputCount = false
+                val currentKeys = mutableSetOf<ByteVector>()
+                val mapType = PsbtError.MapType.GLOBAL
 
-        private fun combineInput(txIn: TxIn, inputs: List<Input>): Input = createInput(
-            txIn,
-            inputs.firstNotNullOfOrNull { it.nonWitnessUtxo },
-            inputs.firstNotNullOfOrNull { it.witnessUtxo },
-            inputs.firstNotNullOfOrNull { it.sighashType },
-            inputs.flatMap { it.partialSigs.toList() }.toMap(),
-            inputs.flatMap { it.derivationPaths.toList() }.toMap(),
-            inputs.firstNotNullOfOrNull { it.redeemScript },
-            inputs.firstNotNullOfOrNull { it.witnessScript },
-            inputs.firstNotNullOfOrNull { it.scriptSig },
-            inputs.firstNotNullOfOrNull { it.scriptWitness },
-            inputs.flatMap { it.ripemd160 }.toSet(),
-            inputs.flatMap { it.sha256 }.toSet(),
-            inputs.flatMap { it.hash160 }.toSet(),
-            inputs.flatMap { it.hash256 }.toSet(),
-            inputs.firstNotNullOfOrNull { it.taprootKeySignature },
-            inputs.flatMap { it.taprootDerivationPaths.toList() }.toMap(),
-            inputs.firstNotNullOfOrNull { it.taprootInternalKey },
-            combineUnknown(inputs.map { it.unknown })
-        )
+                while (ioInput.availableBytes > 0) {
+                    val keyLength = ioInput.readCompact()
+                    if (keyLength == 0) {
+                        when (version ?: 0) {
+                            0 -> {
+                                ensure(unsignedTx != null) { PsbtError.ParseError("missing key", mapType, PSBT_GLOBAL_UNSIGNED_TX) }
+                                ensure(!foundTxVersion) { PsbtError.ParseError("PSBT_GLOBAL_TX_VERSION is not allowed in PSBTv0", mapType, PSBT_GLOBAL_TX_VERSION) }
+                                ensure(!foundFallbackLockTime) { PsbtError.ParseError("PSBT_GLOBAL_FALLBACK_LOCKTIME is not allowed in PSBTv0", mapType, PSBT_GLOBAL_FALLBACK_LOCKTIME) }
+                                ensure(!foundInputCount) { PsbtError.ParseError("PSBT_GLOBAL_INPUT_COUNT is not allowed in PSBTv0", mapType, PSBT_GLOBAL_INPUT_COUNT) }
+                                ensure(!foundOutputCount) { PsbtError.ParseError("PSBT_GLOBAL_OUTPUT_COUNT is not allowed in PSBTv0", mapType, PSBT_GLOBAL_OUTPUT_COUNT) }
+                                ensure(txModifiable == null) { PsbtError.ParseError("PSBT_GLOBAL_TX_MODIFIABLE is not allowed in PSBTv0", mapType, PSBT_GLOBAL_TX_MODIFIABLE) }
+                            }
 
-        private fun combineOutput(outputs: List<Output>): Output = createOutput(
-            outputs.firstNotNullOfOrNull { it.redeemScript },
-            outputs.firstNotNullOfOrNull { it.witnessScript },
-            outputs.flatMap { it.derivationPaths.toList() }.toMap(),
-            outputs.firstNotNullOfOrNull { it.taprootInternalKey },
-            outputs.flatMap { it.taprootDerivationPaths.toList() }.toMap(),
-            combineUnknown(outputs.map { it.unknown })
-        )
+                            1 -> throw PsbtException(PsbtError.ParseError("invalid psbt version 1", mapType, PSBT_GLOBAL_UNSIGNED_TX))
+                            2 -> {
+                                ensure(foundTxVersion) { PsbtError.ParseError("missing key", mapType, PSBT_GLOBAL_TX_VERSION) }
+                                ensure((txVersion ?: 0) >= 2) { PsbtError.ParseError("invalid key", mapType, PSBT_GLOBAL_TX_VERSION) }
+                                ensure(foundInputCount) { PsbtError.ParseError("missing key", mapType, PSBT_GLOBAL_INPUT_COUNT) }
+                                ensure(foundOutputCount) { PsbtError.ParseError("missing key", mapType, PSBT_GLOBAL_OUTPUT_COUNT) }
+                                ensure(unsignedTx == null) { PsbtError.ParseError("PSBT_GLOBAL_UNSIGNED_TX is not allowed in PSBTv2", mapType, PSBT_GLOBAL_UNSIGNED_TX) }
+                            }
+
+                            else -> throw PsbtException(PsbtError.ParseError("invalid psbt version $version", mapType, PSBT_GLOBAL_UNSIGNED_TX))
+                        }
+                        return Psbt(xpub, txVersion, fallbackLockTime, txModifiable, version, proprietary, unknown, listOf(), listOf())
+                    }
+                    val typeAndDataBuffer = ioInput.readNBytes(keyLength)!!
+                    val typeAndData = ByteArrayInput(typeAndDataBuffer)
+                    val keyType = BtcSerializer.varint(typeAndData).toInt()
+                    if (currentKeys.contains(typeAndDataBuffer.byteVector())) throw PsbtException(PsbtError.ParseError("duplicate key", mapType, keyType))
+                    currentKeys.add(typeAndDataBuffer.byteVector())
+
+                    when (keyType) {
+                        PSBT_GLOBAL_UNSIGNED_TX -> {
+                            ensure(typeAndData.availableBytes == 0) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                            val tx = Transaction.read(ioInput.readBlob(), Protocol.PROTOCOL_VERSION or Transaction.SERIALIZE_TRANSACTION_NO_WITNESS)
+                            tx.txIn.forEach {
+                                ensure(it.signatureScript.isEmpty() && it.witness.isNull()) { PsbtError.ParseError("Unsigned tx does not have empty scriptSigs and scriptWitnesses", mapType, keyType) }
+                            }
+                            unsignedTx = tx
+                            inputCount = tx.txIn.size
+                            outputCount = tx.txOut.size
+                            txVersion = tx.version
+                            fallbackLockTime = tx.lockTime
+                        }
+
+                        PSBT_GLOBAL_XPUB -> {
+                            ensure(typeAndData.availableBytes == 78) { PsbtError.ParseError("expected 78 bytes for xpub", mapType, keyType) }
+                            val prefix = Pack.int32BE(typeAndData).toLong() and 0xFFFFFFFF
+                            val xpub1 = DeterministicWallet.ExtendedPublicKey.decode(typeAndData.readNBytes(74)!!)
+                            val keyOrigin = PublicKeyOrigin.read(ioInput)
+                            ensure(keyOrigin.path.length() == xpub1.depth) { PsbtError.ParseError("key path length does not match xpub depth", mapType, keyType) }
+                            ensure(keyOrigin.path.lastChildNumber == xpub1.path.lastChildNumber) { PsbtError.ParseError("key path last child number does not match xpub", mapType, keyType) }
+                            xpub[ExtendedPublicKeyWithMaster(prefix, keyOrigin.fingerprint, xpub1.copy(path = keyOrigin.path))] = keyOrigin
+                        }
+
+                        PSBT_GLOBAL_TX_VERSION -> {
+                            ensure(typeAndData.availableBytes == 0) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                            foundTxVersion = true
+                            txVersion = ioInput.readInt32().toLong()
+                        }
+
+                        PSBT_GLOBAL_FALLBACK_LOCKTIME -> {
+                            ensure(typeAndData.availableBytes == 0) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                            foundFallbackLockTime = true
+                            fallbackLockTime = ioInput.readInt32().toLong()
+                        }
+
+                        PSBT_GLOBAL_INPUT_COUNT -> {
+                            ensure(typeAndData.availableBytes == 0) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                            foundInputCount = true
+                            inputCount = BtcSerializer.varint(ioInput.readBlob()).toInt()
+                        }
+
+                        PSBT_GLOBAL_OUTPUT_COUNT -> {
+                            ensure(typeAndData.availableBytes == 0) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                            foundOutputCount = true
+                            outputCount = BtcSerializer.varint(ioInput.readBlob()).toInt()
+                        }
+
+                        PSBT_GLOBAL_TX_MODIFIABLE -> {
+                            ensure(typeAndData.availableBytes == 0) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                            txModifiable = ioInput.readUint8().toByte()
+                        }
+
+                        PSBT_GLOBAL_VERSION -> {
+                            ensure(typeAndData.availableBytes == 0) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                            version = ioInput.readInt32()
+                            ensure(version <= 2) { PsbtError.ParseError("invalid key", mapType, keyType) }
+                        }
+
+                        PSBT_GLOBAL_PROPRIETARY -> {
+                            proprietary.add(Generic(PSBT_GLOBAL_PROPRIETARY, typeAndData.readNBytes(typeAndData.availableBytes)!!.byteVector(), ioInput.readBlob().byteVector()))
+                        }
+
+                        else -> {
+                            unknown.add(Generic(keyType, typeAndData.readNBytes(typeAndData.availableBytes)!!.byteVector(), ioInput.readBlob().byteVector()))
+                        }
+                    }
+                }
+                throw PsbtException(PsbtError.ParseError("missing separator"))
+            }
+
+            val psbt = readGlobalMap()
+
+            val inputs = buildList {
+                repeat(inputCount) { index ->
+                    val template = if (psbt.getVersion() < 2) {
+                        Input(psbt.getVersion(), previousTxId = unsignedTx!!.txIn[index].outPoint.txid, previousOutputIndex = unsignedTx.txIn[index].outPoint.index, sequence = unsignedTx.txIn[index].sequence)
+                    } else {
+                        Input(psbt.getVersion(), previousTxId = TxId(ByteVector32.Zeroes), previousOutputIndex = -1)
+                    }
+                    val input = Input.read(ioInput, template)
+                    add(input)
+                }
+            }
+            ensure(inputs.map { it.outPoint }.toSet().size == inputs.size) { PsbtError.ParseError("duplicate inputs") }
+            val outputs = buildList {
+                repeat(outputCount) { index ->
+                    val template = if (psbt.getVersion() < 2) {
+                        Output(psbtVersion = psbt.getVersion(), amount = unsignedTx!!.txOut[index].amount, script = unsignedTx.txOut[index].publicKeyScript)
+                    } else {
+                        Output(psbt.getVersion())
+                    }
+                    add(Output.read(ioInput, template))
+                }
+            }
+            return psbt.copy(inputs = inputs, outputs = outputs)
+        }
+
+        @JvmStatic
+        public fun read(input: IoInput): Either<PsbtError, Psbt> = psbtRun { readInternal(input) }
+
+        @JvmStatic
+        public fun read(input: ByteArray): Either<PsbtError, Psbt> = read(ByteArrayInput(input))
+
+        @JvmStatic
+        public fun read(input: ByteVector): Either<PsbtError, Psbt> = read(input.toByteArray())
 
         /**
-         * Joins multiple distinct PSBTs with different inputs and outputs into one PSBT with inputs and outputs from all of
-         * the PSBTs. No input in any of the PSBTs can be in more than one of the PSBTs.
-         *
-         * @param psbts partially signed bitcoin transactions to join.
-         * @return a psbt that contains data from all the input psbts.
+         * @return a joined PSBT. All inputs must be PSBT v0. No input in any of the PSBTs can be in more than one of the PSBTs.
+         * All signatures are removed as they most probably are no longer valid.
          */
         @JvmStatic
-        public fun join(vararg psbts: Psbt): Either<UpdateFailure, Psbt> {
-            return when {
-                psbts.isEmpty() -> Either.Left(UpdateFailure.CannotJoin("no psbt provided"))
-                psbts.map { it.global.version }.toSet().size != 1 -> Either.Left(UpdateFailure.CannotJoin("cannot join psbts with different versions"))
-                psbts.map { it.global.tx.version }.toSet().size != 1 -> Either.Left(UpdateFailure.CannotJoin("cannot join psbts with different tx versions"))
-                psbts.map { it.global.tx.lockTime }.toSet().size != 1 -> Either.Left(UpdateFailure.CannotJoin("cannot join psbts with different tx lockTime"))
-                psbts.any { it.global.tx.txIn.size != it.inputs.size || it.global.tx.txOut.size != it.outputs.size } -> Either.Left(UpdateFailure.CannotJoin("some psbts have an invalid number of inputs/outputs"))
-                psbts.flatMap { it.global.tx.txIn.map { txIn -> txIn.outPoint } }.toSet().size != psbts.sumOf { it.global.tx.txIn.size } -> Either.Left(UpdateFailure.CannotJoin("cannot join psbts that spend the same input"))
-                else -> {
-                    val global = psbts[0].global.copy(
-                        tx = psbts[0].global.tx.copy(
-                            txIn = psbts.flatMap { it.global.tx.txIn },
-                            txOut = psbts.flatMap { it.global.tx.txOut }
-                        ),
-                        extendedPublicKeys = psbts.flatMap { it.global.extendedPublicKeys }.distinct(),
-                        unknown = psbts.flatMap { it.global.unknown }.distinct()
-                    )
-                    Either.Right(psbts[0].copy(
-                        global = global,
-                        inputs = psbts.flatMap { it.inputs },
-                        outputs = psbts.flatMap { it.outputs }
-                    ))
-                }
+        public fun join(psbts: List<Psbt>): Either<PsbtError, Psbt> = psbtRun {
+            psbts.forEach { ensure(it.getVersion() == 0) { PsbtError.ParseError("invalid psbt version ${it.getVersion()}") } }
+            // use the highest tx version and lowest locktime
+            var psbt = Psbt(version = 0, txVersion = psbts.maxOf { it.txVersion ?: 1 }, fallbackLockTime = psbts.minOf { it.fallbackLockTime ?: 0 })
+            psbts.forEach {
+                it.inputs.forEach { input -> psbt = psbt.addInput(input).getOrElse { e -> throw PsbtException(e) } }
+                it.outputs.forEach { output -> psbt = psbt.addOutput(output).getOrElse { e -> throw PsbtException(e) } }
             }
+            psbt.copy(
+                xpub = psbts.map { it.xpub }.fold(mapOf()) { a, b -> a + b },
+                proprietary = psbts.map { it.proprietary }.fold(setOf()) { a, b -> a + b },
+                unknown = psbts.map { it.unknown }.fold(setOf()) { a, b -> a + b },
+            )
         }
 
         @JvmStatic
-        public fun write(psbt: Psbt): ByteVector {
-            val output = ByteArrayOutput()
-            write(psbt, output)
-            return ByteVector(output.toByteArray())
-        }
-
-        @JvmStatic
-        public fun write(psbt: Psbt, out: fr.acinq.bitcoin.io.Output) {
-            /********** Magic header **********/
-            out.write(0x70)
-            out.write(0x73)
-            out.write(0x62)
-            out.write(0x74)
-            out.write(0xff)
-
-            /********** Global types **********/
-            writeDataEntry(DataEntry(ByteVector("00"), ByteVector(Transaction.write(psbt.global.tx, Protocol.PROTOCOL_VERSION or Transaction.SERIALIZE_TRANSACTION_NO_WITNESS))), out)
-            psbt.global.extendedPublicKeys.forEach { xpub ->
-                val key = ByteArrayOutput()
-                key.write(0x01) // <keytype>
-                Pack.writeInt32BE(xpub.prefix.toInt(), key)
-                xpub.extendedPublicKey.write(key)
-                val value = ByteArrayOutput()
-                Pack.writeInt32BE(xpub.masterKeyFingerprint.toInt(), value)
-                xpub.extendedPublicKey.path.path.forEach { child -> Pack.writeInt32LE(child.toInt(), value) }
-                writeDataEntry(DataEntry(ByteVector(key.toByteArray()), ByteVector(value.toByteArray())), out)
-            }
-            if (psbt.global.version > 0) {
-                writeDataEntry(DataEntry(ByteVector("fb"), ByteVector(Pack.writeInt32LE(psbt.global.version.toInt()))), out)
-            }
-            psbt.global.unknown.forEach { writeDataEntry(it, out) }
-            out.write(0x00) // separator
-
-            /********** Inputs **********/
-            psbt.inputs.forEach { input ->
-                input.nonWitnessUtxo?.let { writeDataEntry(DataEntry(ByteVector("00"), ByteVector(Transaction.write(it))), out) }
-                input.witnessUtxo?.let { writeDataEntry(DataEntry(ByteVector("01"), ByteVector(TxOut.write(it))), out) }
-                sortPublicKeys(input.partialSigs).forEach { (publicKey, signature) -> writeDataEntry(DataEntry(ByteVector("02") + publicKey.value, signature), out) }
-                input.sighashType?.let { writeDataEntry(DataEntry(ByteVector("03"), ByteVector(Pack.writeInt32LE(it))), out) }
-                input.redeemScript?.let { writeDataEntry(DataEntry(ByteVector("04"), ByteVector(Script.write(it))), out) }
-                input.witnessScript?.let { writeDataEntry(DataEntry(ByteVector("05"), ByteVector(Script.write(it))), out) }
-                sortPublicKeys(input.derivationPaths).forEach { (publicKey, path) ->
-                    val key = ByteVector("06") + publicKey.value
-                    val value = ByteVector(Pack.writeInt32BE(path.masterKeyFingerprint.toInt())).concat(path.keyPath.path.map { ByteVector(Pack.writeInt32LE(it.toInt())) })
-                    writeDataEntry(DataEntry(key, value), out)
-                }
-                input.scriptSig?.let { writeDataEntry(DataEntry(ByteVector("07"), ByteVector(Script.write(it))), out) }
-                input.scriptWitness?.let { writeDataEntry(DataEntry(ByteVector("08"), ByteVector(ScriptWitness.write(it))), out) }
-                input.ripemd160.forEach { writeDataEntry(DataEntry(ByteVector("0a") + Crypto.ripemd160(it), it), out) }
-                input.sha256.forEach { writeDataEntry(DataEntry(ByteVector("0b") + Crypto.sha256(it), it), out) }
-                input.hash160.forEach { writeDataEntry(DataEntry(ByteVector("0c") + Crypto.hash160(it), it), out) }
-                input.hash256.forEach { writeDataEntry(DataEntry(ByteVector("0d") + Crypto.hash256(it), it), out) }
-                input.taprootKeySignature?.let { writeDataEntry(DataEntry(ByteVector("13"), it), out) }
-                sortXonlyPublicKeys(input.taprootDerivationPaths).forEach { (publicKey, path) ->
-                    val key = ByteVector("16") + publicKey.value
-                    val value = path.write().byteVector()
-                    writeDataEntry(DataEntry(key, value), out)
-                }
-                input.taprootInternalKey?.let { writeDataEntry(DataEntry(ByteVector("17"), it.value), out) }
-                input.unknown.forEach { writeDataEntry(it, out) }
-                out.write(0x00) // separator
-            }
-
-            /********** Outputs **********/
-            psbt.outputs.forEach { output ->
-                output.redeemScript?.let { writeDataEntry(DataEntry(ByteVector("00"), ByteVector(Script.write(it))), out) }
-                output.witnessScript?.let { writeDataEntry(DataEntry(ByteVector("01"), ByteVector(Script.write(it))), out) }
-                sortPublicKeys(output.derivationPaths).forEach { (publicKey, path) ->
-                    val key = ByteVector("02") + publicKey.value
-                    val value = ByteVector(Pack.writeInt32BE(path.masterKeyFingerprint.toInt())).concat(path.keyPath.path.map { ByteVector(Pack.writeInt32LE(it.toInt())) })
-                    writeDataEntry(DataEntry(key, value), out)
-                }
-                output.taprootInternalKey?.let { writeDataEntry(DataEntry(ByteVector("05"), it.value), out) }
-                sortXonlyPublicKeys(output.taprootDerivationPaths).forEach { (publicKey, path) ->
-                    val key = ByteVector("07") + publicKey.value
-                    val value = path.write().byteVector()
-                    writeDataEntry(DataEntry(key, value), out)
-                }
-                output.unknown.forEach { writeDataEntry(it, out) }
-                out.write(0x00) // separator
-            }
-        }
-
-        /** We use lexicographic ordering on the public keys. */
-        private fun <T> sortPublicKeys(publicKeys: Map<PublicKey, T>): List<Pair<PublicKey, T>> {
-            return publicKeys.toList().sortedWith { a, b -> LexicographicalOrdering.compare(a.first, b.first) }
-        }
-
-        /** We use lexicographic ordering on the public keys. */
-        private fun <T> sortXonlyPublicKeys(publicKeys: Map<XonlyPublicKey, T>): List<Pair<XonlyPublicKey, T>> {
-            return publicKeys.toList().sortedWith { a, b -> LexicographicalOrdering.compare(a.first, b.first) }
-        }
-
-        private fun writeDataEntry(entry: DataEntry, output: fr.acinq.bitcoin.io.Output) {
-            BtcSerializer.writeVarint(entry.key.size(), output)
-            output.write(entry.key.bytes)
-            BtcSerializer.writeVarint(entry.value.size(), output)
-            output.write(entry.value.bytes)
-        }
-
-        @JvmStatic
-        public fun read(input: ByteVector): Either<ParseFailure, Psbt> = read(ByteArrayInput(input.toByteArray()))
-
-        @JvmStatic
-        public fun read(input: ByteArray): Either<ParseFailure, Psbt> = read(ByteArrayInput(input))
-
-        @JvmStatic
-        public fun read(input: fr.acinq.bitcoin.io.Input): Either<ParseFailure, Psbt> {
-            /********** Magic header **********/
-            if (input.read() != 0x70 || input.read() != 0x73 || input.read() != 0x62 || input.read() != 0x74) {
-                return Either.Left(ParseFailure.InvalidMagicBytes)
-            }
-            if (input.read() != 0xff) {
-                return Either.Left(ParseFailure.InvalidSeparator)
-            }
-
-            /********** Global types **********/
-            val global = run {
-                val globalMap = readDataMap(input).getOrElse {
-                    return when (it) {
-                        is ReadEntryFailure.DuplicateKeys -> Either.Left(ParseFailure.DuplicateKeys)
-                        else -> Either.Left(ParseFailure.InvalidContent)
-                    }
-                }
-                val keyTypes = setOf(0x00.toByte(), 0x01.toByte(), 0xfb.toByte())
-                val (known, unknown) = globalMap.partition { keyTypes.contains(it.key[0]) }
-                val version = known.find { it.key[0] == 0xfb.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidPsbtVersion("version key must contain exactly 1 byte"))
-                        it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidPsbtVersion("version must contain exactly 4 bytes"))
-                        else -> {
-                            val v = Pack.int32LE(it.value.bytes).toUInt().toLong()
-                            when {
-                                v > Version -> return Either.Left(ParseFailure.UnsupportedPsbtVersion(v))
-                                else -> v
-                            }
-                        }
-                    }
-                } ?: 0L
-                val tx = known.find { it.key[0] == 0x00.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidGlobalTx("global tx key must contain exactly 1 byte"))
-                        else -> {
-                            val tx = try {
-                                Transaction.read(it.value.bytes, Protocol.PROTOCOL_VERSION or Transaction.SERIALIZE_TRANSACTION_NO_WITNESS)
-                            } catch (e: Exception) {
-                                return Either.Left(ParseFailure.InvalidGlobalTx(e.message ?: "failed to parse transaction"))
-                            }
-                            when {
-                                tx.txIn.any { input -> input.hasWitness || !input.signatureScript.isEmpty() } -> return Either.Left(ParseFailure.InvalidGlobalTx("global tx inputs must have empty scriptSigs and witness"))
-                                else -> tx
-                            }
-                        }
-                    }
-                } ?: return Either.Left(ParseFailure.GlobalTxMissing)
-                val xpubs = known.filter { it.key[0] == 0x01.toByte() }.map {
-                    when {
-                        it.key.size() != 79 -> return Either.Left(ParseFailure.InvalidExtendedPublicKey("<xpub> must contain 78 bytes"))
-                        else -> {
-                            val xpub = ByteArrayInput(it.key.drop(1).toByteArray())
-                            val prefix = Pack.int32BE(xpub).toUInt().toLong()
-                            val depth = xpub.read()
-                            val parent = Pack.int32BE(xpub).toUInt().toLong()
-                            val childNumber = Pack.int32BE(xpub).toUInt().toLong()
-                            val chainCode = ByteVector32(xpub.readNBytes(32)!!)
-                            val publicKey = ByteVector(xpub.readNBytes(33)!!)
-                            when {
-                                it.value.size() != 4 * (depth + 1) -> return Either.Left(ParseFailure.InvalidExtendedPublicKey("<xpub> must contain the master key fingerprint and derivation path"))
-                                else -> {
-                                    val masterKeyFingerprint = Pack.int32BE(it.value.take(4).toByteArray()).toUInt().toLong()
-                                    val derivationPath = KeyPath((0 until depth).map { i -> Pack.int32LE(it.value.slice(4 * (i + 1), 4 * (i + 2)).toByteArray()).toUInt().toLong() })
-                                    when {
-                                        derivationPath.lastChildNumber != childNumber -> return Either.Left(ParseFailure.InvalidExtendedPublicKey("<xpub> last child number mismatch"))
-                                        else -> ExtendedPublicKeyWithMaster(prefix, masterKeyFingerprint, DeterministicWallet.ExtendedPublicKey(publicKey, chainCode, depth, derivationPath, parent))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Global(version, tx, xpubs, unknown)
-            }
-
-            /********** Inputs **********/
-            val inputs = global.tx.txIn.map { txIn ->
-                val keyTypes = setOf<Byte>(0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x13, 0x16, 0x17, 0x0a, 0x0b, 0x0c, 0x0d)
-                val entries = readDataMap(input).getOrElse {
-                    return when (it) {
-                        is ReadEntryFailure.DuplicateKeys -> Either.Left(ParseFailure.DuplicateKeys)
-                        else -> Either.Left(ParseFailure.InvalidContent)
-                    }
-                }
-                val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
-                val nonWitnessUtxo = known.find { it.key[0] == 0x00.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo key must contain exactly 1 byte"))
-                        else -> {
-                            val inputTx = try {
-                                Transaction.read(it.value.bytes)
-                            } catch (e: Exception) {
-                                return Either.Left(ParseFailure.InvalidTxInput(e.message ?: "failed to parse transaction"))
-                            }
-                            when {
-                                inputTx.txid != txIn.outPoint.txid || txIn.outPoint.index >= inputTx.txOut.size -> return Either.Left(ParseFailure.InvalidTxInput("non-witness utxo does not match psbt outpoint"))
-                                else -> inputTx
-                            }
-                        }
-                    }
-                }
-                val witnessUtxo = known.find { it.key[0] == 0x01.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("witness utxo key must contain exactly 1 byte"))
-                        else -> {
-                            val txOut = try {
-                                TxOut.read(it.value.bytes)
-                            } catch (e: Exception) {
-                                return Either.Left(ParseFailure.InvalidTxInput(e.message ?: "failed to parse transaction output"))
-                            }
-                            nonWitnessUtxo?.let { tx -> if (tx.txOut[txIn.outPoint.index.toInt()] != txOut) return Either.Left(ParseFailure.InvalidTxInput("witness utxo does not match non-witness utxo output")) }
-                            txOut
-                        }
-                    }
-                }
-                val partialSigs = known.filter { it.key[0] == 0x02.toByte() }.map {
-                    when {
-                        it.key.size() != 34 -> return Either.Left(ParseFailure.InvalidTxInput("public key must contain exactly 33 bytes"))
-                        else -> PublicKey(it.key.drop(1)) to it.value
-                    }
-                }.toMap()
-                val sighashType = known.find { it.key[0] == 0x03.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("sighash type key must contain exactly 1 byte"))
-                        it.value.size() != 4 -> return Either.Left(ParseFailure.InvalidTxInput("sighash type must contain exactly 4 bytes"))
-                        else -> Pack.int32LE(it.value.bytes)
-                    }
-                }
-                val redeemScript = known.find { it.key[0] == 0x04.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("redeem script key must contain exactly 1 byte"))
-                        else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse redeem script")) }
-                    }
-                }
-                val witnessScript = known.find { it.key[0] == 0x05.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("witness script key must contain exactly 1 byte"))
-                        else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse witness script")) }
-                    }
-                }
-                val derivationPaths = known.filter { it.key[0] == 0x06.toByte() }.map {
-                    when {
-                        it.key.size() != 34 -> return Either.Left(ParseFailure.InvalidTxInput("bip32 derivation public key must contain exactly 33 bytes"))
-                        it.value.size() < 4 || it.value.size() % 4 != 0 -> return Either.Left(ParseFailure.InvalidTxInput("bip32 derivation must contain master key fingerprint and child indexes"))
-                        else -> {
-                            val publicKey = PublicKey(it.key.drop(1))
-                            val masterKeyFingerprint = Pack.int32BE(it.value.take(4).toByteArray()).toUInt().toLong()
-                            val childCount = (it.value.size() / 4) - 1
-                            val derivationPath = KeyPath((0 until childCount).map { i -> Pack.int32LE(it.value.slice(4 * (i + 1), 4 * (i + 2)).toByteArray()).toUInt().toLong() })
-                            publicKey to KeyPathWithMaster(masterKeyFingerprint, derivationPath)
-                        }
-                    }
-                }.toMap()
-                val scriptSig = known.find { it.key[0] == 0x07.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("script sig key must contain exactly 1 byte"))
-                        else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("failed to parse script sig")) }
-                    }
-                }
-                val scriptWitness = known.find { it.key[0] == 0x08.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("script witness key must contain exactly 1 byte"))
-                        else -> try {
-                            ScriptWitness.read(it.value.bytes)
-                        } catch (e: Exception) {
-                            return Either.Left(ParseFailure.InvalidTxInput(e.message ?: "failed to parse script witness"))
-                        }
-                    }
-                }
-                val taprootKeySignature = known.find { it.key[0] == 0x13.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("taproot keypath signature key must contain exactly 1 byte"))
-                        it.value.size() != 64 && it.value.size() != 65 -> return Either.Left(ParseFailure.InvalidTxInput("taproot keypath signature must contain 64 or 65 bytes"))
-                        else -> it.value
-                    }
-                }
-                val taprootDerivationPaths = known.filter { it.key[0] == 0x16.toByte() }.map {
-                    when {
-                        it.key.size() != 33 -> return Either.Left(ParseFailure.InvalidTxInput("taproot derivation path key must contain exactly 32 bytes"))
-                        else -> runCatching {
-                            val xonlyPublicKey = XonlyPublicKey(it.key.drop(1).toByteArray().byteVector32())
-                            val path = TaprootBip32DerivationPath.read(it.value.toByteArray())
-                            xonlyPublicKey to path
-                        }.getOrElse { return Either.Left(ParseFailure.InvalidTxInput("invalid taproot derivation path")) }
-                    }
-                }.toMap()
-                val taprootInternalKey = known.find { it.key[0] == 0x17.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxInput("taproot internal key entry must have an empty key"))
-                        it.value.size() != 32 -> return Either.Left(ParseFailure.InvalidTxInput("taproot internal key entry must have a 32 bytes value"))
-                        else -> XonlyPublicKey(it.value.toByteArray().byteVector32())
-                    }
-                }
-                val ripemd160Preimages = known.filter { it.key[0] == 0x0a.toByte() }.map {
-                    when {
-                        it.key.size() != 21 -> return Either.Left(ParseFailure.InvalidTxInput("ripemd160 hash must contain exactly 20 bytes"))
-                        !it.key.drop(1).contentEquals(Crypto.ripemd160(it.value)) -> return Either.Left(ParseFailure.InvalidTxInput("invalid ripemd160 preimage"))
-                        else -> it.value
-                    }
-                }.toSet()
-                val sha256Preimages = known.filter { it.key[0] == 0x0b.toByte() }.map {
-                    when {
-                        it.key.size() != 33 -> return Either.Left(ParseFailure.InvalidTxInput("sha256 hash must contain exactly 32 bytes"))
-                        !it.key.drop(1).contentEquals(Crypto.sha256(it.value)) -> return Either.Left(ParseFailure.InvalidTxInput("invalid sha256 preimage"))
-                        else -> it.value
-                    }
-                }.toSet()
-                val hash160Preimages = known.filter { it.key[0] == 0x0c.toByte() }.map {
-                    when {
-                        it.key.size() != 21 -> return Either.Left(ParseFailure.InvalidTxInput("hash160 hash must contain exactly 20 bytes"))
-                        !it.key.drop(1).contentEquals(Crypto.hash160(it.value)) -> return Either.Left(ParseFailure.InvalidTxInput("invalid hash160 preimage"))
-                        else -> it.value
-                    }
-                }.toSet()
-                val hash256Preimages = known.filter { it.key[0] == 0x0d.toByte() }.map {
-                    when {
-                        it.key.size() != 33 -> return Either.Left(ParseFailure.InvalidTxInput("hash256 hash must contain exactly 32 bytes"))
-                        !it.key.drop(1).contentEquals(Crypto.hash256(it.value)) -> return Either.Left(ParseFailure.InvalidTxInput("invalid hash256 preimage"))
-                        else -> it.value
-                    }
-                }.toSet()
-                createInput(
-                    txIn,
-                    nonWitnessUtxo,
-                    witnessUtxo,
-                    sighashType,
-                    partialSigs,
-                    derivationPaths,
-                    redeemScript,
-                    witnessScript,
-                    scriptSig,
-                    scriptWitness,
-                    ripemd160Preimages,
-                    sha256Preimages,
-                    hash160Preimages,
-                    hash256Preimages,
-                    taprootKeySignature,
-                    taprootDerivationPaths,
-                    taprootInternalKey,
-                    unknown
-                )
-            }
-
-            /********** Outputs **********/
-            val outputs = global.tx.txOut.map {
-                val keyTypes = setOf<Byte>(0x00, 0x01, 0x02, 0x05, 0x07)
-                val entries = readDataMap(input).getOrElse {
-                    return when (it) {
-                        is ReadEntryFailure.DuplicateKeys -> Either.Left(ParseFailure.DuplicateKeys)
-                        else -> Either.Left(ParseFailure.InvalidContent)
-                    }
-                }
-                val (known, unknown) = entries.partition { keyTypes.contains(it.key[0]) }
-                val redeemScript = known.find { it.key[0] == 0x00.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("redeem script key must contain exactly 1 byte"))
-                        else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxOutput("failed to parse redeem script")) }
-                    }
-                }
-                val witnessScript = known.find { it.key[0] == 0x01.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("witness script key must contain exactly 1 byte"))
-                        else -> runCatching { Script.parse(it.value) }.getOrElse { return Either.Left(ParseFailure.InvalidTxOutput("failed to parse witness script")) }
-                    }
-                }
-                val derivationPaths = known.filter { it.key[0] == 0x02.toByte() }.map {
-                    when {
-                        it.key.size() != 34 -> return Either.Left(ParseFailure.InvalidTxOutput("bip32 derivation public key must contain exactly 33 bytes"))
-                        it.value.size() < 4 || it.value.size() % 4 != 0 -> return Either.Left(ParseFailure.InvalidTxOutput("bip32 derivation must contain master key fingerprint and child indexes"))
-                        else -> {
-                            val publicKey = PublicKey(it.key.drop(1))
-                            val masterKeyFingerprint = Pack.int32BE(it.value.take(4).toByteArray()).toUInt().toLong()
-                            val childCount = (it.value.size() / 4) - 1
-                            val derivationPath = KeyPath((0 until childCount).map { i -> Pack.int32LE(it.value.slice(4 * (i + 1), 4 * (i + 2)).toByteArray()).toUInt().toLong() })
-                            publicKey to KeyPathWithMaster(masterKeyFingerprint, derivationPath)
-                        }
-                    }
-                }.toMap()
-                val taprootInternalKey = known.find { it.key[0] == 0x05.toByte() }?.let {
-                    when {
-                        it.key.size() != 1 -> return Either.Left(ParseFailure.InvalidTxOutput("taproot internal key entry must have an empty key"))
-                        it.value.size() != 32 -> return Either.Left(ParseFailure.InvalidTxOutput("taproot internal key entry must have a 32 bytes value"))
-                        else -> XonlyPublicKey(it.value.toByteArray().byteVector32())
-                    }
-                }
-                val taprootDerivationPaths = known.filter { it.key[0] == 0x07.toByte() }.map {
-                    when {
-                        it.key.size() != 33 -> return Either.Left(ParseFailure.InvalidTxOutput("taproot derivation path key must contain exactly 32 bytes"))
-                        else -> {
-                            val xonlyPublicKey = XonlyPublicKey(it.key.drop(1).toByteArray().byteVector32())
-                            val path = TaprootBip32DerivationPath.read(it.value.toByteArray())
-                            xonlyPublicKey to path
-                        }
-                    }
-                }.toMap()
-                createOutput(redeemScript, witnessScript, derivationPaths, taprootInternalKey, taprootDerivationPaths, unknown)
-            }
-
-            return if (input.availableBytes != 0) {
-                Either.Left(ParseFailure.InvalidContent)
-            } else {
-                Either.Right(Psbt(global, inputs, outputs))
-            }
-        }
-
-        private fun createInput(
-            txIn: TxIn,
-            nonWitnessUtxo: Transaction?,
-            witnessUtxo: TxOut?,
-            sighashType: Int?,
-            partialSigs: Map<PublicKey, ByteVector>,
-            derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-            redeemScript: List<ScriptElt>?,
-            witnessScript: List<ScriptElt>?,
-            scriptSig: List<ScriptElt>?,
-            scriptWitness: ScriptWitness?,
-            ripemd160: Set<ByteVector>,
-            sha256: Set<ByteVector>,
-            hash160: Set<ByteVector>,
-            hash256: Set<ByteVector>,
-            taprootKeySignature: ByteVector?,
-            taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>,
-            taprootInternalKey: XonlyPublicKey?,
-            unknown: List<DataEntry>
-        ): Input {
-            val outputIndex = txIn.outPoint.index.toInt()
-            val emptied = redeemScript == null && witnessScript == null && partialSigs.isEmpty() && derivationPaths.isEmpty() && sighashType == null
-            return when {
-                // @formatter:off
-                // If the input is P2A, it doesn't need any signature to be finalized, anyone can spend it.
-                witnessUtxo != null && witnessUtxo.publicKeyScript == Script.write(Script.pay2anchor).byteVector() -> Input.WitnessInput.FinalizedWitnessInput(witnessUtxo, nonWitnessUtxo, Script.witnessPay2anchor, scriptSig, ripemd160, sha256, hash160, hash256, unknown)
-                nonWitnessUtxo != null && nonWitnessUtxo.txOut[outputIndex].publicKeyScript == Script.write(Script.pay2anchor).byteVector() -> Input.WitnessInput.FinalizedWitnessInput(nonWitnessUtxo.txOut[outputIndex], nonWitnessUtxo, Script.witnessPay2anchor, scriptSig, ripemd160, sha256, hash160, hash256, unknown)
-                // If the input is finalized, it must have been emptied otherwise it's invalid.
-                witnessUtxo != null && scriptWitness != null && emptied -> Input.WitnessInput.FinalizedWitnessInput(witnessUtxo, nonWitnessUtxo, scriptWitness, scriptSig, ripemd160, sha256, hash160, hash256, unknown)
-                nonWitnessUtxo != null && scriptSig != null && emptied -> Input.NonWitnessInput.FinalizedNonWitnessInput(nonWitnessUtxo, txIn.outPoint.index.toInt(), scriptSig, ripemd160, sha256, hash160, hash256, unknown)
-                (scriptSig != null || scriptWitness != null) && emptied -> Input.FinalizedInputWithoutUtxo(scriptWitness, scriptSig, ripemd160, sha256, hash160, hash256, unknown)
-                witnessUtxo != null -> Input.WitnessInput.PartiallySignedWitnessInput(witnessUtxo, nonWitnessUtxo, sighashType, partialSigs, derivationPaths, redeemScript, witnessScript, ripemd160, sha256, hash160, hash256, taprootKeySignature, taprootDerivationPaths, taprootInternalKey, unknown)
-                nonWitnessUtxo != null -> Input.NonWitnessInput.PartiallySignedNonWitnessInput(nonWitnessUtxo, txIn.outPoint.index.toInt(), sighashType, partialSigs, derivationPaths, redeemScript, ripemd160, sha256, hash160, hash256, unknown)
-                else -> Input.PartiallySignedInputWithoutUtxo(sighashType, derivationPaths, ripemd160, sha256, hash160, hash256, taprootKeySignature, taprootDerivationPaths, taprootInternalKey, unknown)
-                // @formatter:on
-            }
-        }
-
-        private fun createOutput(
-            redeemScript: List<ScriptElt>?,
-            witnessScript: List<ScriptElt>?,
-            derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-            taprootInternalKey: XonlyPublicKey?,
-            taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>,
-            unknown: List<DataEntry>
-        ): Output = when {
-            witnessScript != null -> Output.WitnessOutput(witnessScript, redeemScript, derivationPaths, taprootInternalKey, taprootDerivationPaths, unknown)
-            redeemScript != null -> Output.NonWitnessOutput(redeemScript, derivationPaths, unknown)
-            else -> Output.UnspecifiedOutput(derivationPaths, taprootInternalKey, taprootDerivationPaths, unknown)
-        }
-
-        private sealed class ReadEntryFailure {
-            object DuplicateKeys : ReadEntryFailure()
-            object InvalidData : ReadEntryFailure()
-            object EndOfDataMap : ReadEntryFailure()
-        }
-
-        private fun readDataMap(input: fr.acinq.bitcoin.io.Input): Either<ReadEntryFailure, List<DataEntry>> {
-            // NB: entries are accumulated in a mutable list, copying an immutable list for each entry makes parsing quadratic in the number of entries.
-            val entries = ArrayList<DataEntry>()
-            while (true) {
-                when (val result = readDataEntry(input)) {
-                    is Either.Right -> entries.add(result.value)
-                    is Either.Left -> return when (result.value) {
-                        is ReadEntryFailure.EndOfDataMap -> {
-                            if (entries.map { it.key }.toSet().size != entries.size) {
-                                Either.Left(ReadEntryFailure.DuplicateKeys)
-                            } else {
-                                Either.Right(entries)
-                            }
-                        }
-
-                        is ReadEntryFailure.InvalidData -> Either.Left(ReadEntryFailure.InvalidData)
-                        else -> Either.Left(result.value)
-                    }
-                }
-            }
-        }
-
-        private fun readDataEntry(input: fr.acinq.bitcoin.io.Input): Either<ReadEntryFailure, DataEntry> {
-            if (input.availableBytes == 0) return Either.Left(ReadEntryFailure.InvalidData)
-            val keyLength = BtcSerializer.varint(input).toInt()
-            if (keyLength == 0) return Either.Left(ReadEntryFailure.EndOfDataMap)
-            val key = input.readNBytes(keyLength) ?: return Either.Left(ReadEntryFailure.InvalidData)
-
-            if (input.availableBytes == 0) return Either.Left(ReadEntryFailure.InvalidData)
-            val valueLength = BtcSerializer.varint(input).toInt()
-            val value = input.readNBytes(valueLength) ?: return Either.Left(ReadEntryFailure.InvalidData)
-
-            return Either.Right(DataEntry(ByteVector(key), ByteVector(value)))
-        }
+        public fun join(vararg psbts: Psbt): Either<PsbtError, Psbt> = join(psbts.toList())
     }
-
 }
 
 /**
@@ -1209,329 +778,775 @@ public data class Psbt(@JvmField val global: Global, @JvmField val inputs: List<
  * @param masterKeyFingerprint fingerprint of the master key.
  * @param extendedPublicKey BIP32 extended public key.
  */
-public data class ExtendedPublicKeyWithMaster(@JvmField val prefix: Long, @JvmField val masterKeyFingerprint: Long, @JvmField val extendedPublicKey: DeterministicWallet.ExtendedPublicKey)
+public data class ExtendedPublicKeyWithMaster(val prefix: Long, val masterKeyFingerprint: Long, val extendedPublicKey: DeterministicWallet.ExtendedPublicKey)
+
+public data class PublicKeyOrigin(val fingerprint: Long, val path: KeyPath) {
+    internal fun write(output: IoOutput) {
+        Pack.writeInt32BE(fingerprint.toInt(), output)
+        path.path.forEach { Pack.writeInt32LE(it.toInt(), output) }
+    }
+
+    internal fun write(): ByteArray {
+        val bos = ByteArrayOutput()
+        write(bos)
+        return bos.toByteArray()
+    }
+
+    internal companion object {
+        internal fun read(input: IoInput): PublicKeyOrigin {
+            val blob = input.readBlob()
+            require(blob.size >= 4 && blob.size % 4 == 0) { "invalid keypath size: ${blob.size}" }
+            val fingerprint = Pack.int32BE(blob).toUInt().toLong()
+            val derivationPath = KeyPath((0 until (blob.size / 4) - 1).map { i -> Pack.int32LE(blob, 4 * (i + 1)).toUInt().toLong() })
+            return PublicKeyOrigin(fingerprint, derivationPath)
+        }
+    }
+}
+
+public data class XonlyPublicKeyOrigin(val hashes: List<ByteVector32>, val fingerprint: Long, val path: KeyPath) {
+    internal fun write(output: IoOutput) {
+        BtcSerializer.writeVarint(hashes.size, output)
+        hashes.forEach { output.write(it) }
+        Pack.writeInt32BE(fingerprint.toInt(), output)
+        path.path.forEach { Pack.writeInt32LE(it.toInt(), output) }
+    }
+
+    internal fun write(): ByteArray {
+        val bos = ByteArrayOutput()
+        write(bos)
+        return bos.toByteArray()
+    }
+
+    internal companion object {
+        fun read(input: IoInput): XonlyPublicKeyOrigin {
+            val blob = input.readBlob()
+            val bis = ByteArrayInput(blob)
+            val count = bis.readCompact()
+            val hashes = buildList {
+                repeat(count) {
+                    add(bis.readNBytes(32)!!.byteVector32())
+                }
+            }
+            require(bis.availableBytes >= 4 && bis.availableBytes % 4 == 0) { "invalid keypath size: ${bis.availableBytes}" }
+            val fingerprint = Pack.int32BE(bis).toLong() and 0xFFFFFFFF
+
+            val derivationPath = buildList {
+                while (bis.availableBytes >= 4) {
+                    add(Pack.int32LE(bis).toLong() and 0xFFFFFFFF)
+                }
+            }
+            return XonlyPublicKeyOrigin(hashes, fingerprint, KeyPath(derivationPath))
+        }
+    }
+}
+
+public data class Generic(val keyType: Int, val keyData: ByteVector, val value: ByteVector)
 
 /**
- * @param masterKeyFingerprint fingerprint of the master key.
- * @param keyPath bip 32 derivation path.
+ * PSBT Input
  */
-public data class KeyPathWithMaster(@JvmField val masterKeyFingerprint: Long, @JvmField val keyPath: KeyPath)
+public data class Input(
+    val psbtVersion: Int,
+    val previousTxId: TxId,
+    val previousOutputIndex: Long,
+    val nonWitnessUtxo: Transaction? = null,
+    val witnessUtxo: TxOut? = null,
+    val partialSignature: Map<PublicKey, ByteVector> = mapOf(),
+    val ripemd160Preimages: Set<ByteVector> = setOf(),
+    val sha256Preimages: Set<ByteVector> = setOf(),
+    val hash160Preimages: Set<ByteVector> = setOf(),
+    val hash256Preimages: Set<ByteVector> = setOf(),
+    val sigHashType: Int? = null,
+    val redeemScript: ByteVector? = null,
+    val witnessScript: ByteVector? = null,
+    val bip32Derivation: Map<PublicKey, PublicKeyOrigin> = mapOf(),
+    val finalScriptSig: ByteVector? = null,
+    val finalScriptWitness: ScriptWitness? = null,
+    val timeLocktime: Long? = null,
+    val heightLockTime: Long? = null,
+    val taprootKeySignature: ByteVector? = null,
+    val taprootScriptSignature: Map<Pair<XonlyPublicKey, ByteVector32>, ByteVector> = mapOf(),
+    val taprootLeafScript: Map<ByteVector, ByteVector> = mapOf(),
+    val taprootBip32Derivation: Map<XonlyPublicKey, XonlyPublicKeyOrigin> = mapOf(),
+    val taprootInternalKey: XonlyPublicKey? = null,
+    val taprootMerkleRoot: ByteVector32? = null,
+    val sequence: Long? = null,
+    val proprietary: Set<Generic> = setOf(),
+    val unknown: Set<Generic> = setOf(),
+) {
+    init {
+        nonWitnessUtxo?.let {
+            ensure(previousOutputIndex < it.txOut.size) { PsbtError.ParseError("non-witness utxo does not match outpoint") }
+            ensure(previousTxId == it.txid) { PsbtError.ParseError("non-witness utxo does not match outpoint") }
+            ensure(it.txOut[previousOutputIndex.toInt()].amount >= Satoshi(0) && it.txOut[previousOutputIndex.toInt()].amount <= Satoshi.MAX_MONEY) { PsbtError.ParseError("invalid non-witness utxo") }
+            if (witnessUtxo != null) {
+                ensure(witnessUtxo == it.txOut[previousOutputIndex.toInt()]) { PsbtError.ParseError("witness utxo and non-witness utxo mismatch") }
+            }
+        }
+        if (witnessUtxo != null) {
+            ensure(witnessUtxo.amount >= Satoshi(0) && witnessUtxo.amount <= Satoshi.MAX_MONEY) { PsbtError.ParseError("invalid non-witness utxo") }
+        }
+    }
+
+    public val outPoint: OutPoint = OutPoint(previousTxId, previousOutputIndex)
+
+    public fun toUnsignedTxIn(): TxIn = TxIn(outPoint, sequence = sequence ?: TxIn.SEQUENCE_FINAL)
+
+    public fun toSignedTxIn(): TxIn? {
+        var signed = toUnsignedTxIn()
+        if (finalScriptSig == null && finalScriptWitness == null) return null
+        if (finalScriptSig != null) signed = signed.updateSignatureScript(finalScriptSig)
+        if (finalScriptWitness != null) signed = signed.updateWitness(finalScriptWitness)
+        return signed
+    }
+
+    public fun hasSignatures(): Boolean =
+        finalScriptSig != null || finalScriptWitness != null || partialSignature.isNotEmpty() || taprootKeySignature != null || taprootScriptSignature.isNotEmpty()
+
+    public fun getUtxo(): Either<PsbtError, TxOut> {
+        return when {
+            nonWitnessUtxo != null -> {
+                if (nonWitnessUtxo.txid != previousTxId) return Either.Left(PsbtError.MissingInputs("non-witness UTXO does not match previous tx id or previous tx output index"))
+                if (previousOutputIndex >= nonWitnessUtxo.txOut.size) return Either.Left(PsbtError.MissingInputs("non-witness UTXO does not match previous tx id or previous tx output index"))
+                Either.Right(nonWitnessUtxo.txOut[previousOutputIndex.toInt()])
+            }
+
+            witnessUtxo != null -> Either.Right(witnessUtxo)
+            else -> Either.Left(PsbtError.MissingInputs("missing UTXO)"))
+        }
+    }
+
+    internal fun merge(input: Input) = Input(
+        psbtVersion = psbtVersion, previousTxId = previousTxId, previousOutputIndex = previousOutputIndex,
+        nonWitnessUtxo = nonWitnessUtxo ?: input.nonWitnessUtxo,
+        witnessUtxo = witnessUtxo ?: input.witnessUtxo,
+        partialSignature = partialSignature + input.partialSignature,
+        ripemd160Preimages = ripemd160Preimages + input.ripemd160Preimages,
+        sha256Preimages = sha256Preimages + input.sha256Preimages,
+        hash160Preimages = hash160Preimages + input.hash160Preimages,
+        hash256Preimages = hash256Preimages + input.hash256Preimages,
+        sigHashType = sigHashType ?: input.sigHashType,
+        redeemScript = redeemScript ?: input.redeemScript,
+        witnessScript = witnessScript ?: input.witnessScript,
+        bip32Derivation = bip32Derivation + input.bip32Derivation,
+        finalScriptSig = finalScriptSig ?: input.finalScriptSig,
+        finalScriptWitness = finalScriptWitness ?: input.finalScriptWitness,
+        timeLocktime = timeLocktime ?: input.timeLocktime,
+        heightLockTime = heightLockTime ?: input.heightLockTime,
+        taprootKeySignature = taprootKeySignature ?: input.taprootKeySignature,
+        taprootScriptSignature = taprootScriptSignature + input.taprootScriptSignature,
+        taprootLeafScript = taprootLeafScript + input.taprootLeafScript,
+        taprootBip32Derivation = taprootBip32Derivation + input.taprootBip32Derivation,
+        taprootInternalKey = taprootInternalKey ?: input.taprootInternalKey,
+        taprootMerkleRoot = taprootMerkleRoot ?: input.taprootMerkleRoot,
+        sequence = sequence ?: input.sequence,
+        proprietary = proprietary + input.proprietary,
+        unknown = unknown + input.unknown,
+    )
+
+    internal fun write(output: IoOutput): IoOutput {
+        nonWitnessUtxo?.let { output.writeKeyValue(PSBT_IN_NON_WITNESS_UTXO, byteArrayOf(), Transaction.write(it)) }
+        witnessUtxo?.let { output.writeKeyValue(PSBT_IN_WITNESS_UTXO, byteArrayOf(), TxOut.write(it)) }
+        if (finalScriptSig == null && finalScriptWitness == null) {
+            partialSignature.entries.forEach { entry ->
+                output.writeKeyValue(PSBT_IN_PARTIAL_SIG, entry.key.value.toByteArray(), entry.value.toByteArray())
+            }
+            sigHashType?.let { output.writeInt32(PSBT_IN_SIGHASH, it) }
+            redeemScript?.let { output.writeKeyValue(PSBT_IN_REDEEMSCRIPT, byteArrayOf(), it.toByteArray()) }
+            witnessScript?.let { output.writeKeyValue(PSBT_IN_WITNESSSCRIPT, byteArrayOf(), it.toByteArray()) }
+            bip32Derivation.entries.sortedWith { a, b -> LexicographicalOrdering.compare(a.key, b.key) }.forEach { entry ->
+                output.writeKeyValue(PSBT_IN_BIP32_DERIVATION, entry.key.value.toByteArray(), entry.value.write())
+            }
+            ripemd160Preimages.map { Crypto.ripemd160(it).byteVector() to it }.sortedWith { a, b -> if (a.first == b.first) 0 else if (isLessThan(a.first, b.first)) -1 else 1 }.forEach {
+                output.writeKeyValue(PSBT_IN_RIPEMD160, it.first.toByteArray(), it.second.toByteArray())
+            }
+            sha256Preimages.map { Crypto.sha256(it).byteVector() to it }.sortedWith { a, b -> if (a.first == b.first) 0 else if (isLessThan(a.first, b.first)) -1 else 1 }.forEach {
+                output.writeKeyValue(PSBT_IN_SHA256, it.first.toByteArray(), it.second.toByteArray())
+            }
+            hash160Preimages.map { Crypto.hash160(it).byteVector() to it }.sortedWith { a, b -> if (a.first == b.first) 0 else if (isLessThan(a.first, b.first)) -1 else 1 }.forEach {
+                output.writeKeyValue(PSBT_IN_HASH160, it.first.toByteArray(), it.second.toByteArray())
+            }
+            hash256Preimages.map { Crypto.hash256(it).byteVector() to it }.sortedWith { a, b -> if (a.first == b.first) 0 else if (isLessThan(a.first, b.first)) -1 else 1 }.forEach {
+                output.writeKeyValue(PSBT_IN_HASH256, it.first.toByteArray(), it.second.toByteArray())
+            }
+            taprootKeySignature?.let { output.writeKeyValue(PSBT_IN_TAP_KEY_SIG, byteArrayOf(), it.toByteArray()) }
+            taprootScriptSignature.entries.forEach { entry ->
+                val typeAndData = run {
+                    val buffer = ByteArrayOutput()
+                    buffer.write(entry.key.first.value)
+                    buffer.write(entry.key.second)
+                    buffer.toByteArray()
+                }
+                output.writeKeyValue(PSBT_IN_TAP_SCRIPT_SIG, typeAndData, entry.value.toByteArray())
+            }
+            taprootLeafScript.entries.forEach { entry ->
+                output.writeKeyValue(PSBT_IN_TAP_LEAF_SCRIPT, entry.key.toByteArray(), entry.value.toByteArray())
+            }
+            taprootBip32Derivation.entries.sortedWith { a, b -> LexicographicalOrdering.compare(a.key, b.key) }.forEach { entry ->
+                output.writeKeyValue(PSBT_IN_TAP_BIP32_DERIVATION, entry.key.value.toByteArray(), entry.value.write())
+            }
+            taprootInternalKey?.let { output.writeKeyValue(PSBT_IN_TAP_INTERNAL_KEY, byteArrayOf(), it.value.toByteArray()) }
+            taprootMerkleRoot?.let { output.writeKeyValue(PSBT_IN_TAP_MERKLE_ROOT, byteArrayOf(), it.toByteArray()) }
+        }
+        finalScriptSig?.let { output.writeKeyValue(PSBT_IN_SCRIPTSIG, byteArrayOf(), it.toByteArray()) }
+        finalScriptWitness?.let { output.writeKeyValue(PSBT_IN_SCRIPTWITNESS, byteArrayOf(), ScriptWitness.write(it)) }
+
+        if (psbtVersion >= 2) {
+            output.writeKeyValue(PSBT_IN_PREVIOUS_TXID, byteArrayOf(), TxHash(previousTxId).value.toByteArray())
+            output.writeInt32(PSBT_IN_OUTPUT_INDEX, previousOutputIndex.toInt())
+            sequence?.let { output.writeInt32(PSBT_IN_SEQUENCE, (it and 0xFFFFFFFF).toInt()) }
+            timeLocktime?.let { output.writeInt32(PSBT_IN_REQUIRED_TIME_LOCKTIME, it.toInt()) }
+            heightLockTime?.let { output.writeInt32(PSBT_IN_REQUIRED_HEIGHT_LOCKTIME, it.toInt()) }
+        }
+        proprietary.forEach { output.writeGeneric(it) }
+        unknown.forEach { output.writeGeneric(it) }
+        BtcSerializer.writeVarint(0, output)
+        return output
+    }
+
+    internal companion object {
+        fun read(input: IoInput, template: Input): Input {
+            var previousTxId: TxId = template.previousTxId
+            var previousOutputIndex = template.previousOutputIndex
+            var nonWitnessUtxo: Transaction? = null
+            var witnessUtxo: TxOut? = null
+            val partialSignature = mutableMapOf<PublicKey, ByteVector>()
+            var sigHashType: Int? = null
+            var redeemScript: ByteVector? = null
+            val ripemd160Preimages = mutableSetOf<ByteVector>()
+            val sha256Preimages = mutableSetOf<ByteVector>()
+            val hash160Preimages = mutableSetOf<ByteVector>()
+            val hash256Preimages = mutableSetOf<ByteVector>()
+            var witnessScript: ByteVector? = null
+            val bip32Derivation = mutableMapOf<PublicKey, PublicKeyOrigin>()
+            var finalScriptSig: ByteVector? = null
+            var finalScriptWitness: ScriptWitness? = null
+            var timeLocktime: Long? = null
+            var heightLockTime: Long? = null
+            var taprootKeySignature: ByteVector? = null
+            val taprootScriptSignature = mutableMapOf<Pair<XonlyPublicKey, ByteVector32>, ByteVector>()
+            val taprootLeafScript = mutableMapOf<ByteVector, ByteVector>()
+            val taprootBip32Derivation = mutableMapOf<XonlyPublicKey, XonlyPublicKeyOrigin>()
+            var taprootInternalKey: XonlyPublicKey? = null
+            var taprootMerkleRoot: ByteVector32? = null
+            var sequence: Long? = template.sequence
+            val proprietary = mutableSetOf<Generic>()
+            val unknown = mutableSetOf<Generic>()
+
+            val currentKeys = mutableSetOf<ByteVector>()
+            var foundPreviousTxId = false
+            var foundPreviousOutputIndex = false
+            val mapType = PsbtError.MapType.INPUT
+
+            while (true) {
+                val keyLength = input.readCompact()
+                if (keyLength == 0) {
+                    if (template.psbtVersion >= 2) {
+                        ensure(foundPreviousTxId) { PsbtError.ParseError("Previous TXID is required in PSBTv2", mapType, PSBT_IN_PREVIOUS_TXID) }
+                        ensure(foundPreviousOutputIndex) { PsbtError.ParseError("Previous output's index is required in PSBTv2", mapType, PSBT_IN_OUTPUT_INDEX) }
+                    }
+                    // once we're here psbtInput.previousTxId and psbtInput.previousOutputIndex have either been read from the input stream (v2) or where provided by the global unsigned tx (v0)
+                    if (nonWitnessUtxo != null) {
+                        ensure(previousOutputIndex < nonWitnessUtxo.txOut.size) { PsbtError.ParseError("non-witness utxo does not match outpoint") }
+                        ensure(previousTxId == nonWitnessUtxo.txid) { PsbtError.ParseError("non-witness utxo does not match outpoint") }
+                        if (witnessUtxo != null) {
+                            ensure(witnessUtxo == nonWitnessUtxo.txOut[previousOutputIndex.toInt()]) { PsbtError.ParseError("witness utxo and non-witness utxo mismatch") }
+                        }
+                    }
+                    // special case for pay-to-anchor that can be spent with an empty witness, bitcoin core will not provide a final witness script (because it is not needed) so we just "sign" it with an empty stack
+                    if (witnessUtxo != null && witnessUtxo.publicKeyScript == Script.write(Script.pay2anchor).byteVector()) finalScriptWitness = Script.witnessPay2anchor
+                    if (nonWitnessUtxo != null && nonWitnessUtxo.txOut[previousOutputIndex.toInt()].publicKeyScript == Script.write(Script.pay2anchor).byteVector()) finalScriptWitness = Script.witnessPay2anchor
+                    return Input(
+                        psbtVersion = template.psbtVersion,
+                        previousTxId,
+                        previousOutputIndex,
+                        nonWitnessUtxo,
+                        witnessUtxo,
+                        partialSignature,
+                        ripemd160Preimages,
+                        sha256Preimages,
+                        hash160Preimages,
+                        hash256Preimages,
+                        sigHashType,
+                        redeemScript,
+                        witnessScript,
+                        bip32Derivation,
+                        finalScriptSig,
+                        finalScriptWitness,
+                        timeLocktime,
+                        heightLockTime,
+                        taprootKeySignature,
+                        taprootScriptSignature,
+                        taprootLeafScript,
+                        taprootBip32Derivation,
+                        taprootInternalKey,
+                        taprootMerkleRoot,
+                        sequence,
+                        proprietary,
+                        unknown,
+                    )
+                }
+                val typeAndDataBuffer = input.readNBytes(keyLength)!!
+                val typeAndData = ByteArrayInput(typeAndDataBuffer)
+                val keyType = BtcSerializer.varint(typeAndData).toInt()
+                val keyData = typeAndData.readNBytes(typeAndData.availableBytes)!!
+                ensure(!currentKeys.contains(typeAndDataBuffer.byteVector())) { PsbtError.ParseError("duplicate key", mapType, keyType) }
+                currentKeys.add(typeAndDataBuffer.byteVector())
+
+                fun readPublicKey(): PublicKey {
+                    ensure(isPubKeyValid(keyData)) { PsbtError.ParseError("invalid public key", mapType, keyType) }
+                    return PublicKey.parse(keyData)
+                }
+
+                fun readXonlyPublicKey(): XonlyPublicKey {
+                    ensure(keyData.size == 32) { PsbtError.ParseError("invalid x-only public key", mapType, keyType) }
+                    return XonlyPublicKey(ByteVector32(keyData))
+                }
+
+                when (keyType) {
+                    PSBT_IN_NON_WITNESS_UTXO -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        val tx = Transaction.read(input.readBlob())
+                        nonWitnessUtxo = tx
+                    }
+
+                    PSBT_IN_WITNESS_UTXO -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        witnessUtxo = TxOut.read(input.readBlob())
+                    }
+
+                    PSBT_IN_PARTIAL_SIG -> {
+                        partialSignature[readPublicKey()] = input.readBlob().byteVector()
+                    }
+
+                    PSBT_IN_SIGHASH -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(input.readCompact() == 4) { PsbtError.ParseError("key data must be a uint32 value", mapType, keyType) }
+                        sigHashType = Pack.int32LE(input)
+                    }
+
+                    PSBT_IN_REDEEMSCRIPT -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        redeemScript = input.readBlob().byteVector()
+                    }
+
+                    PSBT_IN_SCRIPTSIG -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        finalScriptSig = input.readBlob().byteVector()
+                    }
+
+                    PSBT_IN_WITNESSSCRIPT -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        witnessScript = input.readBlob().byteVector()
+                    }
+
+                    PSBT_IN_BIP32_DERIVATION -> {
+                        bip32Derivation[readPublicKey()] = PublicKeyOrigin.read(input)
+                    }
+
+                    PSBT_IN_SCRIPTWITNESS -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        finalScriptWitness = ScriptWitness.read(input.readBlob())
+                    }
+
+                    PSBT_IN_RIPEMD160 -> {
+                        val p = input.readBlob().byteVector()
+                        ensure(Crypto.ripemd160(p).contentEquals(keyData)) { PsbtError.ParseError("preimage does not match hash", mapType, keyType) }
+                        ripemd160Preimages.add(p)
+                    }
+
+                    PSBT_IN_SHA256 -> {
+                        val p = input.readBlob().byteVector()
+                        ensure(Crypto.sha256(p).contentEquals(keyData)) { PsbtError.ParseError("preimage does not match hash", mapType, keyType) }
+                        sha256Preimages.add(p)
+                    }
+
+                    PSBT_IN_HASH160 -> {
+                        val p = input.readBlob().byteVector()
+                        ensure(Crypto.hash160(p).contentEquals(keyData)) { PsbtError.ParseError("preimage does not match hash", mapType, keyType) }
+                        hash160Preimages.add(p)
+                    }
+
+                    PSBT_IN_HASH256 -> {
+                        val p = input.readBlob().byteVector()
+                        ensure(Crypto.hash256(p).contentEquals(keyData)) { PsbtError.ParseError("preimage does not match hash", mapType, keyType) }
+                        hash256Preimages.add(p)
+                    }
+
+                    PSBT_IN_PREVIOUS_TXID -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(template.psbtVersion >= 2) { PsbtError.ParseError("Previous txid is not allowed in PSBTv0", mapType, keyType) }
+                        foundPreviousTxId = true
+                        previousTxId = TxId(TxHash(input.readBlob()))
+                    }
+
+                    PSBT_IN_OUTPUT_INDEX -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(template.psbtVersion >= 2) { PsbtError.ParseError("Previous output index is not allowed in PSBTv0", mapType, keyType) }
+                        foundPreviousOutputIndex = true
+                        previousOutputIndex = input.readInt32().toUInt().toLong()
+                    }
+
+                    PSBT_IN_SEQUENCE -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(template.psbtVersion >= 2) { PsbtError.ParseError("sequence is not allowed in PSBTv0", mapType, keyType) }
+                        sequence = input.readInt32().toUInt().toLong()
+                    }
+
+                    PSBT_IN_REQUIRED_TIME_LOCKTIME -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(template.psbtVersion >= 2) { PsbtError.ParseError("time locktime is not allowed in PSBTv0", mapType, keyType) }
+                        val lockTime = input.readInt32().toUInt().toLong()
+                        ensure(lockTime >= Transaction.LOCKTIME_THRESHOLD) { PsbtError.ParseError("Required time based locktime is invalid (less than 500000000)", mapType, keyType) }
+                        timeLocktime = lockTime
+                    }
+
+                    PSBT_IN_REQUIRED_HEIGHT_LOCKTIME -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(template.psbtVersion >= 2) { PsbtError.ParseError("height locktime is not allowed in PSBTv0", mapType, keyType) }
+                        val lockTime = input.readInt32().toUInt().toLong()
+                        ensure(lockTime < Transaction.LOCKTIME_THRESHOLD) { PsbtError.ParseError("Required height based locktime is invalid (greater than or equal to 500000000)", mapType, keyType) }
+                        ensure(lockTime != 0L) { PsbtError.ParseError("Required height based locktime is invalid (0)", mapType, keyType) }
+                        heightLockTime = lockTime
+                    }
+
+                    PSBT_IN_TAP_KEY_SIG -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        val sig = input.readBlob()
+                        ensure(sig.size == 64 || sig.size == 65) { PsbtError.ParseError("invalid taproot key signature", mapType, keyType) }
+                        taprootKeySignature = sig.byteVector()
+                    }
+
+                    PSBT_IN_TAP_SCRIPT_SIG -> {
+                        ensure(keyData.size == 64) { PsbtError.ParseError("PSBT_IN_TAP_SCRIPT_SIG key must be 64 bytes", mapType, keyType) }
+                        val pub = XonlyPublicKey(keyData.copyOfRange(0, 32).byteVector32())
+                        val leaf = keyData.copyOfRange(32, 64).byteVector32()
+                        val sig = input.readBlob()
+                        ensure(sig.size == 64 || sig.size == 65) { PsbtError.ParseError("invalid taproot script signature", mapType, keyType) }
+                        taprootScriptSignature[Pair(pub, leaf)] = sig.byteVector()
+                    }
+
+                    PSBT_IN_TAP_LEAF_SCRIPT -> {
+                        val controblock = keyData.byteVector()
+                        ensure((controblock.size() - 33).mod(32) == 0) { PsbtError.ParseError("invalid control block size", mapType, keyType) }
+                        ensure((controblock.size() - 33) / 32 in 0..128) { PsbtError.ParseError("invalid control block size", mapType, keyType) }
+                        taprootLeafScript[controblock] = input.readBlob().byteVector()
+                    }
+
+                    PSBT_IN_TAP_BIP32_DERIVATION -> {
+                        taprootBip32Derivation[readXonlyPublicKey()] = XonlyPublicKeyOrigin.read(input)
+                    }
+
+                    PSBT_IN_TAP_INTERNAL_KEY -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        val blob = input.readBlob().also { ensure(it.size == 32) { PsbtError.ParseError("internal key must be 32 bytes", mapType, keyType) } }
+                        taprootInternalKey = XonlyPublicKey(blob.byteVector32())
+                    }
+
+                    PSBT_IN_TAP_MERKLE_ROOT -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        val blob = input.readBlob().also { ensure(it.size == 32) { PsbtError.ParseError("merkle root must be 32 bytes", mapType, keyType) } }
+                        taprootMerkleRoot = blob.byteVector32()
+                    }
+
+                    PSBT_IN_PROPRIETARY -> {
+                        proprietary.add(Generic(PSBT_IN_PROPRIETARY, keyData.byteVector(), input.readBlob().byteVector()))
+                    }
+
+                    else -> {
+                        unknown.add(Generic(keyType, keyData.byteVector(), input.readBlob().byteVector()))
+                    }
+                }
+            }
+        }
+    }
+}
 
 /**
- * @param masterKeyFingerprint fingerprint of the master key.
- * @param keyPath bip 32 derivation path.
+ * PSBT Output
  */
-public data class TaprootBip32DerivationPath(@JvmField val leaves: List<ByteVector32>, @JvmField val masterKeyFingerprint: Long, @JvmField val keyPath: KeyPath) {
-    public fun write(): ByteArray {
-        val out = ByteArrayOutput()
-        BtcSerializer.writeVarint(leaves.size, out)
-        leaves.forEach { BtcSerializer.writeBytes(it, out) }
-        BtcSerializer.writeBytes(ByteVector(Pack.writeInt32BE(masterKeyFingerprint.toInt())).concat(keyPath.path.map { ByteVector(Pack.writeInt32LE(it.toInt())) }), out)
-        return out.toByteArray()
+public data class Output(
+    val psbtVersion: Int,
+    val amount: Satoshi = Satoshi(0),
+    val script: ByteVector = ByteVector.empty,
+    val redeemScript: ByteVector? = null,
+    val witnessScript: ByteVector? = null,
+    val bip32Derivation: Map<PublicKey, PublicKeyOrigin> = mapOf(),
+    val taprootInternalKey: XonlyPublicKey? = null,
+    val taprootTree: ScriptTree? = null,
+    val taprootBip32Derivation: Map<XonlyPublicKey, XonlyPublicKeyOrigin> = mapOf(),
+    val proprietary: Set<Generic> = setOf(),
+    val unknown: Set<Generic> = setOf(),
+) {
+    init {
+        ensure(amount >= Satoshi(0) && amount <= Satoshi.MAX_MONEY) { PsbtError.ParseError("invalid amount") }
     }
 
-    public companion object {
-        public fun read(bin: ByteArray): TaprootBip32DerivationPath {
-            val input = ByteArrayInput(bin)
-            val numLeaves = BtcSerializer.varint(input).toInt()
-            val leaves = (0 until numLeaves).map { BtcSerializer.bytes(input, 32).byteVector32() }
-            // The fingerprint is an unsigned 32-bit value: convert through UInt so that fingerprints whose high bit is
-            // set do not sign-extend into a negative Long. This matches how PSBT_IN_BIP32_DERIVATION and
-            // PSBT_GLOBAL_XPUB fingerprints are parsed elsewhere in this file.
-            val masterKeyFingerprint = Pack.int32BE(input).toUInt().toLong()
-            val childCount = (input.availableBytes / 4)
-            val keyPath = KeyPath((0 until childCount).map { _ -> Pack.int32LE(input).toUInt().toLong() })
-            return TaprootBip32DerivationPath(leaves, masterKeyFingerprint, keyPath)
+    public val txOut: TxOut = TxOut(amount = amount, publicKeyScript = script)
+
+    internal fun merge(output: Output): Output = Output(
+        psbtVersion = psbtVersion, amount = if (amount == Satoshi(0)) output.amount else amount, script = if (script.isEmpty()) output.script else script,
+        redeemScript = redeemScript ?: output.redeemScript,
+        witnessScript = witnessScript ?: output.witnessScript,
+        bip32Derivation = bip32Derivation + output.bip32Derivation,
+        taprootInternalKey = taprootInternalKey ?: output.taprootInternalKey,
+        taprootTree = taprootTree ?: output.taprootTree,
+        taprootBip32Derivation = taprootBip32Derivation + output.taprootBip32Derivation,
+        proprietary = proprietary + output.proprietary,
+        unknown = unknown + output.unknown,
+    )
+
+    internal fun write(output: IoOutput): IoOutput {
+        redeemScript?.let {
+            output.writeKeyValue(PSBT_OUT_REDEEMSCRIPT, byteArrayOf(), it.toByteArray())
+        }
+        witnessScript?.let {
+            output.writeKeyValue(PSBT_OUT_WITNESSSCRIPT, byteArrayOf(), it.toByteArray())
+        }
+        bip32Derivation.entries.sortedWith { a, b -> LexicographicalOrdering.compare(a.key, b.key) }.forEach { entry ->
+            output.writeKeyValue(PSBT_OUT_BIP32_DERIVATION, entry.key.value.toByteArray(), entry.value.write())
+        }
+        if (psbtVersion >= 2) {
+            output.writeKeyValue(PSBT_OUT_AMOUNT, byteArrayOf(), BtcSerializer.writeUInt64(amount.toULong()))
+            output.writeKeyValue(PSBT_OUT_SCRIPT, byteArrayOf(), script.toByteArray())
+        }
+        proprietary.forEach { output.writeGeneric(it) }
+        taprootInternalKey?.let {
+            output.writeKeyValue(PSBT_OUT_TAP_INTERNAL_KEY, byteArrayOf(), it.value.toByteArray())
+        }
+        taprootTree?.let {
+            output.writeKeyValue(PSBT_OUT_TAP_TREE, byteArrayOf(), it.write())
+        }
+        taprootBip32Derivation.entries.sortedWith { a, b -> LexicographicalOrdering.compare(a.key, b.key) }.forEach { entry ->
+            output.writeKeyValue(PSBT_OUT_TAP_BIP32_DERIVATION, entry.key.value.toByteArray(), entry.value.write())
+        }
+        unknown.forEach { output.writeGeneric(it) }
+        BtcSerializer.writeVarint(0, output)
+        return output
+    }
+
+    internal companion object {
+        fun read(input: IoInput, template: Output): Output {
+            var amount: Satoshi = template.amount
+            var script = template.script
+            var redeemScript = template.redeemScript
+            var witnessScript = template.witnessScript
+            val bip32Derivation = mutableMapOf<PublicKey, PublicKeyOrigin>()
+            var taprootInternalKey: XonlyPublicKey? = null
+            var taprootTree: ScriptTree? = null
+            val taprootBip32Derivation = mutableMapOf<XonlyPublicKey, XonlyPublicKeyOrigin>()
+            val proprietary = mutableSetOf<Generic>()
+            val unknown = mutableSetOf<Generic>()
+            var foundAmount = false
+            var foundScript = false
+            val currentKeys = mutableSetOf<ByteVector>()
+            val mapType = PsbtError.MapType.OUTPUT
+
+            while (true) {
+                val keyLength = input.readCompact()
+                if (keyLength == 0) {
+                    if (template.psbtVersion >= 2) {
+                        ensure(foundAmount) { PsbtError.ParseError("missing key", mapType, PSBT_OUT_AMOUNT) }
+                        ensure(foundScript) { PsbtError.ParseError("missing key", mapType, PSBT_OUT_SCRIPT) }
+                    }
+                    return Output(template.psbtVersion, amount, script, redeemScript, witnessScript, bip32Derivation, taprootInternalKey, taprootTree, taprootBip32Derivation, proprietary, unknown)
+                }
+                val typeAndDataBuffer = input.readNBytes(keyLength)!!
+                val typeAndData = ByteArrayInput(typeAndDataBuffer)
+                val keyType = BtcSerializer.varint(typeAndData).toInt()
+                val keyData = typeAndData.readNBytes(typeAndData.availableBytes)!!
+                ensure(!currentKeys.contains(typeAndDataBuffer.byteVector())) { PsbtError.ParseError("duplicate key", mapType, keyType) }
+                currentKeys.add(typeAndDataBuffer.byteVector())
+
+                fun readXonlyPublicKey(): XonlyPublicKey {
+                    ensure(keyData.size == 32) { PsbtError.ParseError("invalid x-only public key", mapType, keyType) }
+                    return XonlyPublicKey(ByteVector32(keyData))
+                }
+
+                when (keyType) {
+                    PSBT_OUT_REDEEMSCRIPT -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        redeemScript = input.readBlob().byteVector()
+                    }
+
+                    PSBT_OUT_WITNESSSCRIPT -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        witnessScript = input.readBlob().byteVector()
+                    }
+
+                    PSBT_OUT_BIP32_DERIVATION -> {
+                        ensure(isPubKeyValid(keyData)) { PsbtError.ParseError("invalid public key", mapType, keyType) }
+                        val pub = PublicKey.parse(keyData)
+                        bip32Derivation[pub] = PublicKeyOrigin.read(input)
+                    }
+
+                    PSBT_OUT_AMOUNT -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(template.psbtVersion >= 2) { PsbtError.ParseError("amount is not allowed in PSBTv0", mapType, keyType) }
+                        ensure(input.readCompact() == 8) { PsbtError.ParseError("expected value size to be 8 bytes", mapType, keyType) }
+                        foundAmount = true
+                        amount = uint64(input).toLong().toSatoshi()
+                    }
+
+                    PSBT_OUT_SCRIPT -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        ensure(template.psbtVersion >= 2) { PsbtError.ParseError("script is not allowed in PSBTv0", mapType, keyType) }
+                        foundScript = true
+                        script = input.readBlob().byteVector()
+                    }
+
+                    PSBT_OUT_TAP_INTERNAL_KEY -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        val blob = input.readBlob().also { ensure(it.size == 32) { PsbtError.ParseError("internal key must be 32 bytes", mapType, keyType) } }
+                        taprootInternalKey = XonlyPublicKey(blob.byteVector32())
+                    }
+
+                    PSBT_OUT_TAP_TREE -> {
+                        ensure(keyData.isEmpty()) { PsbtError.ParseError("key data must be empty", mapType, keyType) }
+                        val blob = input.readBlob()
+                        val tree = ScriptTree.read(ByteArrayInput(blob))
+                        taprootTree = tree
+                    }
+
+                    PSBT_OUT_TAP_BIP32_DERIVATION -> {
+                        taprootBip32Derivation[readXonlyPublicKey()] = XonlyPublicKeyOrigin.read(input)
+                    }
+
+                    PSBT_OUT_PROPRIETARY -> {
+                        proprietary.add(Generic(PSBT_OUT_PROPRIETARY, keyData.byteVector(), input.readBlob().byteVector()))
+                    }
+
+                    else -> {
+                        unknown.add(Generic(keyType, keyData.byteVector(), input.readBlob().byteVector()))
+                    }
+                }
+            }
         }
     }
 }
 
-public data class DataEntry(@JvmField val key: ByteVector, @JvmField val value: ByteVector)
+internal fun IoInput.readCompact() = BtcSerializer.varint(this).toInt()
 
-/**
- * Global data for the PSBT.
- *
- * @param version psbt version.
- * @param tx partially signed transaction. NB: the transaction must be serialized with the "old" format (without witnesses).
- * @param extendedPublicKeys (optional) extended public keys used when signing inputs and producing outputs.
- * @param unknown (optional) unknown global entries.
- */
-public data class Global(
-    @JvmField val version: Long,
-    @JvmField val tx: Transaction,
-    @JvmField val extendedPublicKeys: List<ExtendedPublicKeyWithMaster>,
-    @JvmField val unknown: List<DataEntry>
-)
+internal fun IoInput.readBlob(): ByteArray = this.readNBytes(this.readCompact())!!
 
-/** A PSBT input. A valid PSBT must contain one such input per input of the [[Global.tx]]. */
-public sealed class Input {
-    // @formatter:off
-    /** Non-witness utxo, used when spending non-segwit outputs (may also be included when spending segwit outputs). */
-    public abstract val nonWitnessUtxo: Transaction?
-    /** Witness utxo, used when spending segwit outputs. */
-    public abstract val witnessUtxo: TxOut?
-    /** Sighash type to be used when producing signatures for this output. */
-    public abstract val sighashType: Int?
-    /** Signatures as would be pushed to the stack from a scriptSig or witness. */
-    public abstract val partialSigs: Map<PublicKey, ByteVector>
-    /** Derivation paths used for the signatures. */
-    public abstract val derivationPaths: Map<PublicKey, KeyPathWithMaster>
-    /** Redeem script for this input (when using p2sh). */
-    public abstract val redeemScript: List<ScriptElt>?
-    /** Witness script for this input (when using p2wsh). */
-    public abstract val witnessScript: List<ScriptElt>?
-    /** Fully constructed scriptSig with signatures and any other scripts necessary for the input to pass validation. */
-    public abstract val scriptSig: List<ScriptElt>?
-    /** Fully constructed scriptWitness with signatures and any other scripts necessary for the input to pass validation. */
-    public abstract val scriptWitness: ScriptWitness?
-    /** RipeMD160 preimages (e.g. for miniscript hash challenges). */
-    public abstract val ripemd160: Set<ByteVector>
-    /** Sha256 preimages (e.g. for miniscript hash challenges). */
-    public abstract val sha256: Set<ByteVector>
-    /** Hash160 preimages (e.g. for miniscript hash challenges). */
-    public abstract val hash160: Set<ByteVector>
-    /** Hash256 preimages (e.g. for miniscript hash challenges). */
-    public abstract val hash256: Set<ByteVector>
-    /** taproot keypath signature */
-    public abstract val taprootKeySignature: ByteVector?
-    /** Derivation paths used for taproot signatures, key is the internal key */
-    public abstract val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>
-    /** Internal key used for taproot signatures */
-    public abstract val taprootInternalKey: XonlyPublicKey?
-    /** (optional) Unknown global entries. */
-    public abstract val unknown: List<DataEntry>
-    // @formatter:on
+internal fun IoInput.readInt32(): Int {
+    require(this.readCompact() == 4) { "int32 expects 4 bytes" }
+    return Pack.int32LE(this)
+}
 
-    /**
-     * A partially signed input without details about the utxo.
-     * More signatures may need to be added before it can be finalized.
-     */
-    public data class PartiallySignedInputWithoutUtxo(
-        override val sighashType: Int?,
-        override val derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-        override val ripemd160: Set<ByteVector>,
-        override val sha256: Set<ByteVector>,
-        override val hash160: Set<ByteVector>,
-        override val hash256: Set<ByteVector>,
-        override val taprootKeySignature: ByteVector?,
-        override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>,
-        override val taprootInternalKey: XonlyPublicKey?,
-        override val unknown: List<DataEntry>,
-    ) : Input() {
-        override val nonWitnessUtxo: Transaction? = null
-        override val witnessUtxo: TxOut? = null
-        override val redeemScript: List<ScriptElt>? = null
-        override val witnessScript: List<ScriptElt>? = null
-        override val partialSigs: Map<PublicKey, ByteVector> = mapOf()
-        override val scriptSig: List<ScriptElt>? = null
-        override val scriptWitness: ScriptWitness? = null
+internal fun IoInput.readUint8(): Int {
+    require(this.readCompact() == 1) { "uint8 expects 1 bytes" }
+    return this.read()
+}
+
+internal fun IoOutput.writeBlob(blob: ByteArray) {
+    BtcSerializer.writeVarint(blob.size, this)
+    this.write(blob)
+}
+
+internal fun IoOutput.writeKeyValue(keyType: Int, keyData: ByteArray, value: ByteArray): IoOutput {
+    val typeAndData = run {
+        val buffer = ByteArrayOutput()
+        BtcSerializer.writeVarint(keyType, buffer)
+        buffer.write(keyData)
+        buffer.toByteArray()
+    }
+    this.writeBlob(typeAndData)
+    this.writeBlob(value)
+    return this
+}
+
+internal fun IoOutput.writeCompact(keyType: Int, value: Int) = writeKeyValue(keyType, byteArrayOf(), run {
+    val bos = ByteArrayOutput()
+    BtcSerializer.writeVarint(value, bos)
+    bos.toByteArray()
+})
+
+internal fun IoOutput.writeInt32(keyType: Int, value: Int) = writeKeyValue(keyType, byteArrayOf(), Pack.writeInt32LE(value))
+
+internal fun IoOutput.writeGeneric(generic: Generic) = writeKeyValue(generic.keyType, generic.keyData.toByteArray(), generic.value.toByteArray())
+
+// @formatter:off
+public const val PSBT_GLOBAL_UNSIGNED_TX:Int = 0x00
+public const val PSBT_GLOBAL_XPUB:Int = 0x01
+public const val PSBT_GLOBAL_TX_VERSION:Int = 0x02
+public const val PSBT_GLOBAL_FALLBACK_LOCKTIME:Int = 0x03
+public const val PSBT_GLOBAL_INPUT_COUNT:Int = 0x04
+public const val PSBT_GLOBAL_OUTPUT_COUNT:Int = 0x05
+public const val PSBT_GLOBAL_TX_MODIFIABLE:Int = 0x06
+public const val PSBT_GLOBAL_VERSION:Int = 0xFB
+public const val PSBT_GLOBAL_PROPRIETARY:Int = 0xFC
+
+// Input types
+public const val PSBT_IN_NON_WITNESS_UTXO:Int = 0x00
+public const val PSBT_IN_WITNESS_UTXO:Int = 0x01
+public const val PSBT_IN_PARTIAL_SIG:Int = 0x02
+public const val PSBT_IN_SIGHASH:Int = 0x03
+public const val PSBT_IN_REDEEMSCRIPT:Int = 0x04
+public const val PSBT_IN_WITNESSSCRIPT:Int = 0x05
+public const val PSBT_IN_BIP32_DERIVATION:Int = 0x06
+public const val PSBT_IN_SCRIPTSIG:Int = 0x07
+public const val PSBT_IN_SCRIPTWITNESS:Int = 0x08
+public const val PSBT_IN_RIPEMD160:Int = 0x0A
+public const val PSBT_IN_SHA256:Int = 0x0B
+public const val PSBT_IN_HASH160:Int = 0x0C
+public const val PSBT_IN_HASH256:Int = 0x0D
+public const val PSBT_IN_PREVIOUS_TXID:Int = 0x0e
+public const val PSBT_IN_OUTPUT_INDEX:Int = 0x0f
+public const val PSBT_IN_SEQUENCE:Int = 0x10
+public const val PSBT_IN_REQUIRED_TIME_LOCKTIME:Int = 0x11
+public const val PSBT_IN_REQUIRED_HEIGHT_LOCKTIME:Int = 0x12
+public const val PSBT_IN_TAP_KEY_SIG:Int = 0x13
+public const val PSBT_IN_TAP_SCRIPT_SIG:Int = 0x14
+public const val PSBT_IN_TAP_LEAF_SCRIPT:Int = 0x15
+public const val PSBT_IN_TAP_BIP32_DERIVATION:Int = 0x16
+public const val PSBT_IN_TAP_INTERNAL_KEY:Int = 0x17
+public const val PSBT_IN_TAP_MERKLE_ROOT:Int = 0x18
+public const val PSBT_IN_MUSIG2_PARTICIPANT_PUBKEYS:Int = 0x1a
+public const val PSBT_IN_MUSIG2_PUB_NONCE:Int = 0x1b
+public const val PSBT_IN_MUSIG2_PARTIAL_SIG:Int = 0x1c
+public const val PSBT_IN_PROPRIETARY:Int = 0xFC
+
+// Output types
+public const val PSBT_OUT_REDEEMSCRIPT:Int = 0x00
+public const val PSBT_OUT_WITNESSSCRIPT:Int = 0x01
+public const val PSBT_OUT_BIP32_DERIVATION:Int = 0x02
+public const val PSBT_OUT_AMOUNT:Int = 0x03
+public const val PSBT_OUT_SCRIPT:Int = 0x04
+public const val PSBT_OUT_TAP_INTERNAL_KEY:Int = 0x05
+public const val PSBT_OUT_TAP_TREE:Int = 0x06
+public const val PSBT_OUT_TAP_BIP32_DERIVATION:Int = 0x07
+public const val PSBT_OUT_MUSIG2_PARTICIPANT_PUBKEYS:Int = 0x08
+public const val PSBT_OUT_PROPRIETARY:Int = 0xFC
+// @formatter:on
+
+public sealed class PsbtError {
+    public abstract val message: String
+
+    public enum class MapType {
+        GLOBAL, INPUT, OUTPUT
     }
 
-    /**
-     * A fully signed input without details about the utxo.
-     * Input finalizers should keep the utxo to allow transaction extractors to verify the final network serialized
-     * transaction, but it's not mandatory, so we may not have it available when parsing psbt inputs.
-     */
-    public data class FinalizedInputWithoutUtxo(
-        override val scriptWitness: ScriptWitness?,
-        override val scriptSig: List<ScriptElt>?,
-        override val ripemd160: Set<ByteVector>,
-        override val sha256: Set<ByteVector>,
-        override val hash160: Set<ByteVector>,
-        override val hash256: Set<ByteVector>,
-        override val unknown: List<DataEntry>
-    ) : Input() {
-        override val nonWitnessUtxo: Transaction? = null
-        override val witnessUtxo: TxOut? = null
-        override val sighashType: Int? = null
-        override val partialSigs: Map<PublicKey, ByteVector> = mapOf()
-        override val derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf()
-        override val taprootKeySignature: ByteVector? = null
-        override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
-        override val taprootInternalKey: XonlyPublicKey? = null
-        override val redeemScript: List<ScriptElt>? = null
-        override val witnessScript: List<ScriptElt>? = null
-    }
-
-    /** An input spending a segwit output. */
-    public sealed class WitnessInput : Input() {
-        public abstract val txOut: TxOut
-        public val amount: Satoshi by lazy { txOut.amount }
-        override val witnessUtxo: TxOut? by lazy { txOut }
-
-        /** A partially signed segwit input. More signatures may need to be added before it can be finalized. */
-        public data class PartiallySignedWitnessInput(
-            override val txOut: TxOut,
-            override val nonWitnessUtxo: Transaction?,
-            override val sighashType: Int?,
-            override val partialSigs: Map<PublicKey, ByteVector>,
-            override val derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-            override val redeemScript: List<ScriptElt>?,
-            override val witnessScript: List<ScriptElt>?,
-            override val ripemd160: Set<ByteVector>,
-            override val sha256: Set<ByteVector>,
-            override val hash160: Set<ByteVector>,
-            override val hash256: Set<ByteVector>,
-            override val taprootKeySignature: ByteVector?,
-            override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>,
-            override val taprootInternalKey: XonlyPublicKey?,
-            override val unknown: List<DataEntry>
-        ) : WitnessInput() {
-            override val scriptSig: List<ScriptElt>? = null
-            override val scriptWitness: ScriptWitness? = null
-        }
-
-        /** A fully signed segwit input. */
-        public data class FinalizedWitnessInput(
-            override val txOut: TxOut,
-            override val nonWitnessUtxo: Transaction?,
-            override val scriptWitness: ScriptWitness,
-            override val scriptSig: List<ScriptElt>?,
-            override val ripemd160: Set<ByteVector>,
-            override val sha256: Set<ByteVector>,
-            override val hash160: Set<ByteVector>,
-            override val hash256: Set<ByteVector>,
-            override val unknown: List<DataEntry>
-        ) : WitnessInput() {
-            override val sighashType: Int? = null
-            override val partialSigs: Map<PublicKey, ByteVector> = mapOf()
-            override val derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf()
-            override val taprootKeySignature: ByteVector? = null
-            override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
-            override val taprootInternalKey: XonlyPublicKey? = null
-            override val redeemScript: List<ScriptElt>? = null
-            override val witnessScript: List<ScriptElt>? = null
-        }
-    }
-
-    /** An input spending a non-segwit output. */
-    public sealed class NonWitnessInput : Input() {
-        public abstract val inputTx: Transaction
-        public abstract val outputIndex: Int
-        public val amount: Satoshi by lazy { inputTx.txOut[outputIndex].amount }
-        override val nonWitnessUtxo: Transaction? by lazy { inputTx }
-
-        // The following fields should only be present for inputs which spend segwit outputs (including P2SH embedded ones).
-        override val witnessUtxo: TxOut? = null
-        override val witnessScript: List<ScriptElt>? = null
-        override val taprootKeySignature: ByteVector? = null
-        override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
-        override val taprootInternalKey: XonlyPublicKey? = null
-
-        /** A partially signed non-segwit input. More signatures may need to be added before it can be finalized. */
-        public data class PartiallySignedNonWitnessInput(
-            override val inputTx: Transaction,
-            override val outputIndex: Int,
-            override val sighashType: Int?,
-            override val partialSigs: Map<PublicKey, ByteVector>,
-            override val derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-            override val redeemScript: List<ScriptElt>?,
-            override val ripemd160: Set<ByteVector>,
-            override val sha256: Set<ByteVector>,
-            override val hash160: Set<ByteVector>,
-            override val hash256: Set<ByteVector>,
-            override val unknown: List<DataEntry>
-        ) : NonWitnessInput() {
-            override val scriptSig: List<ScriptElt>? = null
-            override val scriptWitness: ScriptWitness? = null
-        }
-
-        /** A fully signed non-segwit input. */
-        public data class FinalizedNonWitnessInput(
-            override val inputTx: Transaction,
-            override val outputIndex: Int,
-            override val scriptSig: List<ScriptElt>,
-            override val ripemd160: Set<ByteVector>,
-            override val sha256: Set<ByteVector>,
-            override val hash160: Set<ByteVector>,
-            override val hash256: Set<ByteVector>,
-            override val unknown: List<DataEntry>
-        ) : NonWitnessInput() {
-            override val sighashType: Int? = null
-            override val partialSigs: Map<PublicKey, ByteVector> = mapOf()
-            override val derivationPaths: Map<PublicKey, KeyPathWithMaster> = mapOf()
-            override val redeemScript: List<ScriptElt>? = null
-            override val witnessScript: List<ScriptElt>? = null
-            override val scriptWitness: ScriptWitness? = null
-        }
+    public data class ParseError(override val message: String, val mapType: MapType? = null, val keyType: Int? = null) : PsbtError()
+    public data class MissingInputs(override val message: String) : PsbtError()
+    public data class UpdateError(override val message: String) : PsbtError()
+    public data class SigningError(override val message: String) : PsbtError()
+    public data class ExtractError(override val message: String) : PsbtError()
+    public data class GenericError(val e: Exception) : PsbtError() {
+        override val message: String = e.toString()
     }
 }
 
-/** A PSBT output. A valid PSBT must contain one such output per output of the [[Global.tx]]. */
-public sealed class Output {
-    // @formatter:off
-    /** Redeem script for this output (when using p2sh). */
-    public abstract val redeemScript: List<ScriptElt>?
-    /** Witness script for this output (when using p2wsh). */
-    public abstract val witnessScript: List<ScriptElt>?
-    /** Derivation paths used to produce the public keys associated to this output. */
-    public abstract val derivationPaths: Map<PublicKey, KeyPathWithMaster>
-    /** Internal key used to produce the public key associated to this output. */
-    public abstract val taprootInternalKey: XonlyPublicKey?
-    /** Taproot Derivation paths used to produce the public keys associated to this output. */
-    public abstract val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>
-    /** (optional) Unknown global entries. */
-    public abstract val unknown: List<DataEntry>
-    // @formatter:on
+public class PsbtException(public val error: PsbtError) : RuntimeException(error.message)
 
-    /** A non-segwit output. */
-    public data class NonWitnessOutput(
-        override val redeemScript: List<ScriptElt>?,
-        override val derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-        override val unknown: List<DataEntry>
-    ) : Output() {
-        override val witnessScript: List<ScriptElt>? = null
-        override val taprootInternalKey: XonlyPublicKey? = null
-        override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath> = mapOf()
-    }
-
-    /** A segwit output. */
-    public data class WitnessOutput(
-        override val witnessScript: List<ScriptElt>?,
-        override val redeemScript: List<ScriptElt>?,
-        override val derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-        override val taprootInternalKey: XonlyPublicKey?,
-        override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>,
-        override val unknown: List<DataEntry>
-    ) : Output()
-
-    /** An output for which usage of segwit is currently unknown. */
-    public data class UnspecifiedOutput(
-        override val derivationPaths: Map<PublicKey, KeyPathWithMaster>,
-        override val taprootInternalKey: XonlyPublicKey?,
-        override val taprootDerivationPaths: Map<XonlyPublicKey, TaprootBip32DerivationPath>,
-        override val unknown: List<DataEntry>
-    ) : Output() {
-        override val redeemScript: List<ScriptElt>? = null
-        override val witnessScript: List<ScriptElt>? = null
-    }
+private inline fun ensure(condition: Boolean, reason: () -> PsbtError) {
+    if (!condition) throw PsbtException(reason())
 }
 
-public sealed class UpdateFailure {
-    public data class InvalidInput(val reason: String) : UpdateFailure()
-    public data class InvalidNonWitnessUtxo(val reason: String) : UpdateFailure()
-    public data class InvalidWitnessUtxo(val reason: String) : UpdateFailure()
-    public data class CannotCombine(val reason: String) : UpdateFailure()
-    public data class CannotJoin(val reason: String) : UpdateFailure()
-    public data class CannotUpdateInput(val index: Int, val reason: String) : UpdateFailure()
-    public data class CannotUpdateOutput(val index: Int, val reason: String) : UpdateFailure()
-    public data class CannotSignInput(val index: Int, val reason: String) : UpdateFailure()
-    public data class CannotFinalizeInput(val index: Int, val reason: String) : UpdateFailure()
-    public data class CannotExtractTx(val reason: String) : UpdateFailure()
-}
-
-public data class SignPsbtResult(val psbt: Psbt, val sig: ByteVector)
-
-public sealed class ParseFailure {
-    public object InvalidMagicBytes : ParseFailure()
-    public object InvalidSeparator : ParseFailure()
-    public object DuplicateKeys : ParseFailure()
-    public data class InvalidPsbtVersion(val reason: String) : ParseFailure()
-    public data class UnsupportedPsbtVersion(val version: Long) : ParseFailure()
-    public data class InvalidGlobalTx(val reason: String) : ParseFailure()
-    public object GlobalTxMissing : ParseFailure()
-    public data class InvalidExtendedPublicKey(val reason: String) : ParseFailure()
-    public data class InvalidTxInput(val reason: String) : ParseFailure()
-    public data class InvalidTxOutput(val reason: String) : ParseFailure()
-    public object InvalidContent : ParseFailure()
+private inline fun <T> psbtRun(f: () -> T): Either<PsbtError, T> = try {
+    Either.Right(f())
+} catch (e: PsbtException) {
+    Either.Left(e.error)
+} catch (e: Exception) {
+    Either.Left(PsbtError.GenericError(e))
 }
